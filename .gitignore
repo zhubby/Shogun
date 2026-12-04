@@ -6,3 +6,23 @@ assets/data/*.sqlite
 assets/data/*.sqlite-*
 materials/
 docs/book/
+
+# Binary assets supplied by the development archive
+/assets/**/*.png
+/assets/**/*.mp3
+/assets/**/*.ttf
+/packaging/linux/hicolor/**/*.png
+/packaging/macos/*.icns
+/packaging/windows/*.ico
+
+# Local art originals, previews, and intermediate exports
+/assets/maps/generated/
+/assets/maps/terrain/commanderies/
+/assets/maps/terrain/provinces/
+/assets/maps/terrain/qa/
+/assets/maps/city-icons/originals/
+/assets/maps/city-icons/qa/
+/assets/portraits/originals/
+/assets/portraits/qa/
+/assets/ui/originals/
+/assets/ui/qa/

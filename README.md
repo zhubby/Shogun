@@ -111,6 +111,7 @@
 
 - Rust 1.85+（edition 2024）
 - SQLite 3
+- rclone 和 PowerShell，用于同步私有开发资源包。见[开发资源配置](docs/src/build/dev-setup.md#开发资源)
 
 ### 运行与开发
 

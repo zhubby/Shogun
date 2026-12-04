@@ -4,7 +4,20 @@
 
 - **Rust 1.85+**（edition 2024）
 - **SQLite 3**
+- **rclone 与 PowerShell**，用于同步开发资源包
 - **mdbook**（文档构建，可选）
+
+## 开发资源
+
+开发资源包保存在局域网 RustFS 的 `shogun-assets` 桶中。`packaging/dev-assets.lock.json` 固定当前版本、对象路径和 SHA-256。应用图标和背景音乐在编译时嵌入，首次检出后先同步资源。
+
+用 `rclone config` 创建名为 `shogun` 的 S3 remote，provider 选择 `Other`，endpoint 填 RustFS 的 HTTP 地址，region 设为 `us-east-1`，启用 path-style。使用 rclone 自己的配置文件或 AWS 环境变量提供凭据。
+
+```powershell
+rtk powershell -NoProfile -ExecutionPolicy RemoteSigned -File packaging/sync-dev-assets.ps1
+```
+
+脚本校验完整资源包并复用本机缓存。遇到与包内容不同的现有文件会提示其路径。确认要用锁定版本覆盖这些文件时，加 `-ReplaceExisting`。在 macOS 或 Linux 上可用 `rtk pwsh -NoProfile -File packaging/sync-dev-assets.ps1`。
 
 ## 快速开始
 
