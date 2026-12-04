@@ -1,3 +1,5 @@
+mod briefing;
+mod campaign_result;
 mod chrome;
 mod city_list;
 mod diplomacy;
@@ -7,11 +9,14 @@ mod map_overlays;
 mod officer_browser;
 mod officer_common;
 mod officer_detail;
+mod pending_orders;
+mod report_archive;
 mod save_report;
 mod shrine;
 mod technology;
 mod turn_summary;
 
+pub(super) use events::toggle_event_center;
 pub(super) use officer_browser::{
     OFFICER_BROWSER_MODAL_WIDTH, OfficerBrowserTableOptions, officer_browser_filters,
     officer_browser_table, officer_tag_category_label, officer_tag_definitions_by_category,
@@ -65,9 +70,14 @@ pub(super) fn in_game_hud(
     officer_detail::officer_detail_modal(ctx, ui_state, t, screen, async_runtime);
     technology::technology_hud(ctx, ui_state, t, screen);
     events::event_center_hud(ctx, ui_state, t, screen);
+    pending_orders::pending_orders_hud(ctx, ui_state, t, screen);
     events::event_popup_hud(ctx, ui_state, t, screen);
+    report_archive::report_archive_hud(ctx, ui_state, t, screen);
     turn_summary::turn_summary_hud(ctx, ui_state, t, screen);
+    briefing::briefing_hud(ctx, ui_state, t, screen);
+    campaign_result::campaign_result_hud(ctx, ui_state, t, screen);
     chrome::return_main_menu_confirm_hud(ctx, ui_state, t, screen);
+    events::end_month_confirm_hud(ctx, ui_state, t, screen);
 }
 
 #[cfg(test)]
@@ -115,6 +125,8 @@ pub(in crate::core::hud) mod test_support {
             native_place: None,
             birth_year: Some(spouse.birth_year),
             death_year: None,
+            birth_year_estimated: false,
+            death_year_estimated: false,
             gender: OfficerGender::Female,
             stats,
             tags: Vec::new(),
@@ -144,6 +156,8 @@ pub(in crate::core::hud) mod test_support {
             native_place: None,
             birth_year: Some(child.birth_year),
             death_year: None,
+            birth_year_estimated: false,
+            death_year_estimated: false,
             gender: OfficerGender::Male,
             stats,
             tags: Vec::new(),

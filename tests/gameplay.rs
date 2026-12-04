@@ -198,6 +198,9 @@ fn suppress_all_dynamic_except(game: &mut GameState, allowed_template_id: &str) 
 }
 
 fn force_player_famine_candidate(game: &mut GameState) {
+    game.events.clear();
+    game.next_event_sequence = 0;
+    game.dynamic_event_cooldowns.clear();
     suppress_all_dynamic_except(game, "famine");
     game.roads.clear();
     let non_pingyuan_city_ids = game
@@ -213,8 +216,8 @@ fn force_player_famine_candidate(game: &mut GameState) {
     for city in game.cities.values_mut() {
         if city.faction_id == game.player_faction_id {
             city.food = 150;
-            city.population = city.population.max(100_000);
-            city.order = 70;
+            city.population = city.population.max(1_000_000);
+            city.order = 40;
             city.agriculture = 1;
             city.commerce = 1;
             city.defense = 1;
@@ -261,6 +264,9 @@ fn expedition_movement(
         commander_id: commander_id.to_string(),
         officer_ids: vec![commander_id.to_string()],
         troops,
+        cargo: ResourceBundle::default(),
+        stock: Default::default(),
+        stock_delivery_waiting: false,
         food_supply: 1_000,
         wounded_troops: TroopPool::default(),
         assignments: vec![ExpeditionAssignment::commander(
@@ -507,7 +513,7 @@ fn diplomacy_actions_apply_relation_treaty_and_passage_rules() {
     .unwrap();
     resolve_command_batch(&mut truce, Vec::new());
     let relation = truce.relation("liu_bei", "cao_cao").unwrap();
-    assert_eq!(relation.truce_until_turn, Some(truce_start + 6));
+    assert_eq!(relation.truce_until_turn, Some(truce_start + 5));
     assert_eq!(relation.score, -35);
 
     let mut peace = sample_game();
@@ -520,7 +526,7 @@ fn diplomacy_actions_apply_relation_treaty_and_passage_rules() {
     .unwrap();
     resolve_command_batch(&mut peace, Vec::new());
     let relation = peace.relation("liu_bei", "cao_cao").unwrap();
-    assert_eq!(relation.truce_until_turn, Some(peace_start + 12));
+    assert_eq!(relation.truce_until_turn, Some(peace_start + 11));
     assert_eq!(relation.score, 0);
 
     let mut passage = sample_game();
@@ -535,7 +541,7 @@ fn diplomacy_actions_apply_relation_treaty_and_passage_rules() {
     let relation = passage.relation("liu_bei", "cao_cao").unwrap();
     assert_eq!(
         relation.passage_rights.get("liu_bei"),
-        Some(&(passage_start + 12))
+        Some(&(passage_start + 11))
     );
     assert_eq!(relation.score, 13);
 
@@ -728,9 +734,11 @@ fn transfer_can_reinforce_besieged_owned_city_through_passage_route() {
         "pingyuan",
         "liu_bei",
         CommandKind::Transfer {
+            stock: StockCargo::default(),
             target_city_id: "xiapi".to_string(),
             troops: infantry(300),
             officer_ids: vec!["jian_yong".to_string()],
+            resources: ResourceBundle::default(),
         },
     );
 
@@ -779,6 +787,95 @@ fn besieged_city_rejects_other_siege_faction_but_allows_same_faction_reinforceme
 }
 
 #[test]
+fn all_friendly_besiegers_enter_when_the_last_army_takes_the_city() {
+    let mut game = sample_game();
+    let target = game.cities.get_mut("xuchang").unwrap();
+    target.troops = infantry(200);
+    target.training = 0;
+    target.defense = 0;
+    target.governor_id = None;
+    target.facilities.clear();
+    for (officer, source, troops) in [("zhang_fei", "xiapi", 100), ("guan_yu", "pingyuan", 3_300)] {
+        game.officers.get_mut(officer).unwrap().city_id = None;
+        let movement = expedition_movement(
+            &game,
+            "liu_bei",
+            source,
+            "xuchang",
+            officer,
+            infantry(troops),
+            Some(game.turn),
+        );
+        game.army_movements.push(movement);
+    }
+
+    let report = resolve_command_batch(&mut game, Vec::new());
+    assert!(report_messages(&report).contains("关羽 攻下 许昌"));
+    assert_eq!(game.cities["xuchang"].faction_id, "liu_bei");
+    assert!(game.army_movements.is_empty());
+    assert_eq!(
+        game.officers["zhang_fei"].city_id.as_deref(),
+        Some("xuchang")
+    );
+    assert_eq!(game.officers["guan_yu"].city_id.as_deref(), Some("xuchang"));
+    assert!(report_messages(&report).contains("出征队进入 许昌"));
+    assert_eq!(
+        city_management_summary(&game, "xuchang")
+            .unwrap()
+            .besieging_armies,
+        0
+    );
+}
+
+#[test]
+fn later_expedition_besieges_after_capture_and_processed_allies_enter() {
+    let mut game = sample_game();
+    place_test_officer_for_faction(&mut game, "sun_quan", "jianye", "sun_quan", 90);
+    let target = game.cities.get_mut("xuchang").unwrap();
+    target.troops = infantry(200);
+    target.training = 0;
+    target.defense = 0;
+    target.governor_id = None;
+    target.facilities.clear();
+    for (faction, officer, source, troops, siege_started_turn) in [
+        ("liu_bei", "zhang_fei", "xiapi", 100, Some(game.turn)),
+        ("liu_bei", "guan_yu", "pingyuan", 3_300, Some(game.turn)),
+        ("sun_quan", "sun_quan", "jianye", 1_200, None),
+        ("liu_bei", "zhao_yun", "pingyuan", 500, Some(game.turn)),
+    ] {
+        game.officers.get_mut(officer).unwrap().city_id = None;
+        let movement = expedition_movement(
+            &game,
+            faction,
+            source,
+            "xuchang",
+            officer,
+            infantry(troops),
+            siege_started_turn,
+        );
+        game.army_movements.push(movement);
+    }
+
+    let report = resolve_command_batch(&mut game, Vec::new());
+    let messages = report_messages(&report);
+    let capture = messages.find("关羽 攻下 许昌").unwrap();
+    let first_entry = messages.find("出征队进入 许昌").unwrap();
+    let counter_siege = messages.find("孙权 抵达 许昌，开始围攻").unwrap();
+    let last_entry = messages.rfind("出征队进入 许昌").unwrap();
+
+    assert!(capture < first_entry && first_entry < counter_siege && counter_siege < last_entry);
+    assert_eq!(game.cities["xuchang"].faction_id, "liu_bei");
+    for officer in ["zhang_fei", "guan_yu", "zhao_yun"] {
+        assert_eq!(game.officers[officer].city_id.as_deref(), Some("xuchang"));
+    }
+    assert_eq!(game.army_movements.len(), 1);
+    let siege = &game.army_movements[0];
+    assert_eq!(siege.issuer_faction_id, "sun_quan");
+    assert_eq!(siege.target_city_id, "xuchang");
+    assert!(siege.siege_started_turn.is_some());
+}
+
+#[test]
 fn competing_expeditions_to_same_target_leave_only_first_siege_faction() {
     let mut game = sample_game();
     place_test_officer_for_faction(&mut game, "sun_quan", "jianye", "sun_quan", 90);
@@ -812,6 +909,14 @@ fn competing_expeditions_to_same_target_leave_only_first_siege_faction() {
     );
     game.army_movements.push(first);
     game.army_movements.push(second);
+    assert_eq!(
+        competing_expedition_before_arrival(&game, "liu_bei", "xuchang", game.turn)
+            .map(|army| army.issuer_faction_id.as_str()),
+        Some("sun_quan")
+    );
+    assert!(
+        competing_expedition_before_arrival(&game, "liu_bei", "xuchang", game.turn - 1).is_none()
+    );
 
     let report = resolve_command_batch(&mut game, Vec::new());
     let messages = report_messages(&report);
@@ -826,6 +931,82 @@ fn competing_expeditions_to_same_target_leave_only_first_siege_faction() {
     assert_eq!(target_movements[0].issuer_faction_id, "liu_bei");
     assert!(target_movements[0].siege_started_turn.is_some());
     assert_eq!(game.officers["sun_quan"].city_id.as_deref(), Some("jianye"));
+}
+
+fn expedition_arriving_after_starving_siege() -> GameState {
+    let mut game = sample_game();
+    place_test_officer_for_faction(&mut game, "sun_quan", "jianye", "sun_quan", 90);
+    let target = game.cities.get_mut("xuchang").unwrap();
+    target.troops = infantry(20_000);
+    target.training = 100;
+    target.defense = 100;
+    target.governor_id = None;
+    target.facilities.clear();
+    game.officers.get_mut("zhang_fei").unwrap().city_id = None;
+    game.officers.get_mut("sun_quan").unwrap().city_id = None;
+    let mut starving = expedition_movement(
+        &game,
+        "liu_bei",
+        "xiapi",
+        "xuchang",
+        "zhang_fei",
+        infantry(1_200),
+        Some(game.turn - 1),
+    );
+    starving.food_supply = 0;
+    let arriving = expedition_movement(
+        &game,
+        "sun_quan",
+        "jianye",
+        "xuchang",
+        "sun_quan",
+        infantry(1_200),
+        None,
+    );
+    game.army_movements.extend([starving, arriving]);
+    game
+}
+
+#[test]
+fn later_expedition_can_besiege_after_the_last_besieger_runs_out_of_food() {
+    let mut game = expedition_arriving_after_starving_siege();
+    let turn = game.turn;
+
+    let report = resolve_command_batch(&mut game, Vec::new());
+
+    assert!(report_messages(&report).contains("粮草耗尽"));
+    assert_eq!(game.officers["zhang_fei"].city_id.as_deref(), Some("xiapi"));
+    assert_eq!(game.officers["sun_quan"].city_id, None);
+    assert_eq!(game.army_movements.len(), 1);
+    let siege = &game.army_movements[0];
+    assert_eq!(siege.issuer_faction_id, "sun_quan");
+    assert_eq!(siege.target_city_id, "xuchang");
+    assert_eq!(siege.siege_started_turn, Some(turn));
+}
+
+#[test]
+fn later_expedition_withdraws_if_an_existing_besieger_still_remains() {
+    let mut game = expedition_arriving_after_starving_siege();
+    game.officers.get_mut("guan_yu").unwrap().city_id = None;
+    let continued_siege = expedition_movement(
+        &game,
+        "liu_bei",
+        "pingyuan",
+        "xuchang",
+        "guan_yu",
+        infantry(1_200),
+        Some(game.turn - 1),
+    );
+    game.army_movements.push(continued_siege);
+
+    let report = resolve_command_batch(&mut game, Vec::new());
+    let messages = report_messages(&report);
+
+    assert!(messages.contains("粮草耗尽"));
+    assert!(messages.contains("已被其他势力围攻，出征队撤回"));
+    assert_eq!(game.officers["sun_quan"].city_id.as_deref(), Some("jianye"));
+    assert_eq!(game.army_movements.len(), 1);
+    assert_eq!(game.army_movements[0].commander_id, "guan_yu");
 }
 
 #[test]
@@ -857,7 +1038,7 @@ fn expedition_marks_relation_hostile_and_clears_treaties() {
     resolve_command_batch(&mut game, commands);
     let relation = game.relation("liu_bei", "cao_cao").unwrap();
 
-    assert!(relation.is_hostile());
+    assert!(relation.is_hostile(game.turn));
     assert_eq!(relation.score, -80);
     assert_eq!(relation.truce_until_turn, None);
     assert!(relation.passage_rights.is_empty());
@@ -1921,9 +2102,11 @@ fn transfer_moves_troops_between_adjacent_owned_cities() {
             "pingyuan",
             "liu_bei",
             CommandKind::Transfer {
+                stock: StockCargo::default(),
                 target_city_id: "xiapi".to_string(),
                 troops: infantry(700),
                 officer_ids: Vec::new(),
+                resources: ResourceBundle::default(),
             },
         ),
     )
@@ -1977,6 +2160,77 @@ fn pending_expedition_reserves_deputy_officers() {
     let pending_officers = game.pending_officer_ids();
     assert!(pending_officers.contains("zhang_fei"));
     assert!(pending_officers.contains("chen_dao"));
+}
+
+#[test]
+fn withdrawing_one_city_order_releases_only_its_reservations() {
+    let mut game = sample_game();
+    let remaining_order = command(
+        "pingyuan",
+        "liu_bei",
+        CommandKind::Develop {
+            focus: DevelopmentFocus::Agriculture,
+        },
+    );
+    let expedition = command(
+        "xiapi",
+        "zhang_fei",
+        CommandKind::Expedition {
+            target_city_id: "xuchang".into(),
+            assignments: vec![
+                ExpeditionAssignment::commander("zhang_fei".into(), TroopKind::Infantry, 1_000),
+                ExpeditionAssignment::deputy("chen_dao".into(), TroopKind::Archers, 800),
+            ],
+            food_supply: 200,
+        },
+    );
+    let xiapi_before = available_city_resources(&game, "xiapi").unwrap();
+    queue_player_command(&mut game, remaining_order.clone()).unwrap();
+    queue_player_command(&mut game, expedition.clone()).unwrap();
+    let pingyuan_available = available_city_resources(&game, "pingyuan").unwrap();
+    assert_eq!(
+        available_city_resources(&game, "xiapi").unwrap().food,
+        xiapi_before.food - 200
+    );
+    assert!(game.pending_officer_ids().contains("chen_dao"));
+
+    assert_eq!(
+        withdraw_player_command(&mut game, "xiapi"),
+        Some(expedition.clone())
+    );
+    assert_eq!(game.pending_commands.as_slice(), &[remaining_order]);
+    assert_eq!(
+        available_city_resources(&game, "xiapi").unwrap(),
+        xiapi_before
+    );
+    assert_eq!(
+        available_city_resources(&game, "pingyuan").unwrap(),
+        pingyuan_available
+    );
+    assert_eq!(
+        game.pending_officer_ids(),
+        ["liu_bei"].into_iter().collect()
+    );
+    assert!(withdraw_player_command(&mut game, "xiapi").is_none());
+    queue_player_command(&mut game, expedition).unwrap();
+}
+
+#[test]
+fn withdrawing_an_order_requires_a_running_game_and_the_player_issuer() {
+    let mut game = sample_game();
+    let mut foreign_order = command("xuchang", "cao_cao", CommandKind::Train);
+    foreign_order.issuer_faction_id = "cao_cao".into();
+    game.pending_commands.push(foreign_order.clone());
+    assert!(withdraw_player_command(&mut game, "xuchang").is_none());
+    game.pending_commands.clear();
+
+    let order = command("pingyuan", "liu_bei", CommandKind::Train);
+    queue_player_command(&mut game, order.clone()).unwrap();
+    game.status = GameStatus::Victory {
+        reason: String::new(),
+    };
+    assert!(withdraw_player_command(&mut game, "pingyuan").is_none());
+    assert_eq!(game.pending_commands, vec![order]);
 }
 
 #[test]
@@ -2561,9 +2815,11 @@ fn save_load_preserves_officer_profile_extensions_and_dynamic_loyalty() {
         native_place: Some("涿郡涿县".to_string()),
         birth_year: Some(161),
         death_year: Some(223),
+        birth_year_estimated: false,
+        death_year_estimated: false,
         gender: OfficerGender::Male,
         stats: officer.stats,
-        tags: vec!["ruler".to_string()],
+        tags: vec!["role:ruler".to_string()],
         confidence: SourceConfidence::High,
         biography: String::new(),
         relationships: Vec::new(),
@@ -2600,255 +2856,16 @@ fn save_load_preserves_officer_profile_extensions_and_dynamic_loyalty() {
 }
 
 #[test]
-fn old_save_json_missing_profile_extensions_still_deserializes() {
-    let mut game_json = serde_json::to_value(sample_game()).unwrap();
-    game_json
-        .as_object_mut()
-        .unwrap()
-        .remove("officer_tag_definitions");
-    game_json
-        .as_object_mut()
-        .unwrap()
-        .remove("officer_tag_aliases");
-    let officers = game_json
-        .get_mut("officers")
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap();
-    let liu_bei = officers
-        .get_mut("liu_bei")
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap();
-    liu_bei.insert(
-        "profile".to_string(),
-        serde_json::json!({
-            "id": "liu_bei",
-            "name": "刘备",
-            "courtesy_name": "玄德",
-            "native_place": "涿郡涿县",
-            "birth_year": 161,
-            "death_year": 223,
-            "stats": {
-                "leadership": 76,
-                "strength": 72,
-                "intelligence": 78,
-                "politics": 80,
-                "charm": 99
-            },
-            "tags": ["ruler"],
-            "confidence": "High",
-            "notes": "旧存档资料"
-        }),
-    );
-    liu_bei.remove("gender");
-    let profile = liu_bei
-        .get_mut("profile")
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap();
-    profile.remove("gender");
-    profile.remove("biography");
-    profile.remove("relationships");
+fn save_load_preserves_scenario_briefing() {
+    let game = sample_game();
+    assert!(!game.scenario_briefing.background_zh.is_empty());
+    let temp = tempfile::tempdir().unwrap();
+    let manager = SaveManager::new(temp.path());
+    manager.save_slot("briefing", "剧本指引", &game).unwrap();
 
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-    let officer = &loaded.officers["liu_bei"];
-    let profile = officer.profile.as_ref().unwrap();
+    let loaded = manager.load_slot("briefing").unwrap();
 
-    assert_eq!(officer.gender, OfficerGender::Male);
-    assert_eq!(profile.gender, OfficerGender::Male);
-    assert!(profile.biography.is_empty());
-    assert!(profile.relationships.is_empty());
-    assert!(loaded.officer_tag_definitions.is_empty());
-    assert!(loaded.officer_tag_aliases.is_empty());
-}
-
-#[test]
-fn old_save_json_missing_army_movements_still_deserializes() {
-    let mut game_json = serde_json::to_value(sample_game()).unwrap();
-    game_json.as_object_mut().unwrap().remove("army_movements");
-
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-
-    assert!(loaded.army_movements.is_empty());
-}
-
-#[test]
-fn old_save_json_missing_wounded_and_supply_fields_still_deserializes() {
-    let mut game = sample_game();
-    queue_player_command(
-        &mut game,
-        command(
-            "xiapi",
-            "zhang_fei",
-            CommandKind::Expedition {
-                target_city_id: "xuchang".to_string(),
-                assignments: vec![ExpeditionAssignment::commander(
-                    "zhang_fei".to_string(),
-                    TroopKind::Infantry,
-                    500,
-                )],
-                food_supply: 100,
-            },
-        ),
-    )
-    .unwrap();
-    let commands = game.pending_commands.clone();
-    resolve_command_batch(&mut game, commands);
-
-    let mut game_json = serde_json::to_value(game).unwrap();
-    let cities = game_json
-        .get_mut("cities")
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap();
-    cities
-        .get_mut("xiapi")
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap()
-        .remove("wounded_troops");
-    let movement = game_json
-        .get_mut("army_movements")
-        .and_then(serde_json::Value::as_array_mut)
-        .unwrap()[0]
-        .as_object_mut()
-        .unwrap();
-    movement.remove("food_supply");
-    movement.remove("wounded_troops");
-    movement.remove("siege_started_turn");
-
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-
-    assert_eq!(loaded.cities["xiapi"].wounded_troops.total(), 0);
-    assert_eq!(loaded.army_movements[0].food_supply, 0);
-    assert_eq!(loaded.army_movements[0].wounded_troops.total(), 0);
-    assert_eq!(loaded.army_movements[0].siege_started_turn, None);
-}
-
-#[test]
-fn old_pending_expedition_missing_food_supply_defaults_to_zero() {
-    let mut game = sample_game();
-    queue_player_command(
-        &mut game,
-        command(
-            "xiapi",
-            "zhang_fei",
-            CommandKind::Expedition {
-                target_city_id: "xuchang".to_string(),
-                assignments: vec![ExpeditionAssignment::commander(
-                    "zhang_fei".to_string(),
-                    TroopKind::Infantry,
-                    500,
-                )],
-                food_supply: 100,
-            },
-        ),
-    )
-    .unwrap();
-
-    let mut game_json = serde_json::to_value(game).unwrap();
-    let expedition_kind = game_json
-        .get_mut("pending_commands")
-        .and_then(serde_json::Value::as_array_mut)
-        .unwrap()[0]
-        .get_mut("kind")
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap()
-        .get_mut("Expedition")
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap();
-    expedition_kind.remove("food_supply");
-
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-    let CommandKind::Expedition { food_supply, .. } = &loaded.pending_commands[0].kind else {
-        panic!("expected pending expedition");
-    };
-    assert_eq!(*food_supply, 0);
-}
-
-#[test]
-fn old_save_json_missing_technologies_still_deserializes() {
-    let mut game_json = serde_json::to_value(sample_game()).unwrap();
-    game_json.as_object_mut().unwrap().remove("technologies");
-
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-
-    assert!(loaded.technologies.is_empty());
-}
-
-#[test]
-fn old_save_json_missing_diplomacy_extensions_still_deserializes() {
-    let mut game = sample_game();
-    game.pending_diplomacy
-        .push(diplomacy_order("cao_cao", DiplomacyActionKind::Truce));
-    let turn = game.turn;
-    game.relation_mut("liu_bei", "cao_cao")
-        .passage_rights
-        .insert("liu_bei".to_string(), turn + 12);
-    let mut game_json = serde_json::to_value(game).unwrap();
-    game_json
-        .as_object_mut()
-        .unwrap()
-        .remove("pending_diplomacy");
-    let diplomacy = game_json
-        .get_mut("diplomacy")
-        .and_then(serde_json::Value::as_object_mut)
-        .unwrap();
-    for relation in diplomacy.values_mut() {
-        relation.as_object_mut().unwrap().remove("passage_rights");
-    }
-
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-
-    assert!(loaded.pending_diplomacy.is_empty());
-    assert!(
-        loaded
-            .relation("liu_bei", "cao_cao")
-            .unwrap()
-            .passage_rights
-            .is_empty()
-    );
-}
-
-#[test]
-fn old_save_json_missing_scenario_era_name_still_deserializes() {
-    let mut game_json = serde_json::to_value(sample_game()).unwrap();
-    let object = game_json.as_object_mut().unwrap();
-    object.insert(
-        "scenario_name".to_string(),
-        serde_json::Value::String("建安五年 官渡前夜".to_string()),
-    );
-    object.remove("scenario_era_name");
-
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-
-    assert!(loaded.scenario_era_name.is_empty());
-    assert_eq!(loaded.scenario_title(), "官渡前夜");
-    assert_eq!(loaded.scenario_full_name(), "建安五年 官渡前夜");
-}
-
-#[test]
-fn old_save_json_missing_events_still_deserializes() {
-    let mut game_json = serde_json::to_value(sample_game()).unwrap();
-    let object = game_json.as_object_mut().unwrap();
-    object.remove("events");
-    object.remove("next_event_sequence");
-    object.remove("dynamic_event_cooldowns");
-
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-
-    assert!(loaded.events.is_empty());
-    assert_eq!(loaded.next_event_sequence, 0);
-    assert!(loaded.dynamic_event_cooldowns.is_empty());
-}
-
-#[test]
-fn old_save_json_missing_officer_recruitments_still_deserializes() {
-    let mut game_json = serde_json::to_value(sample_game()).unwrap();
-    let object = game_json.as_object_mut().unwrap();
-    object.remove("officer_recruitments");
-    object.remove("next_officer_recruitment_sequence");
-
-    let loaded: GameState = serde_json::from_value(game_json).unwrap();
-
-    assert!(loaded.officer_recruitments.is_empty());
-    assert_eq!(loaded.next_officer_recruitment_sequence, 0);
+    assert_eq!(loaded.scenario_briefing, game.scenario_briefing);
 }
 
 #[test]
@@ -2978,6 +2995,7 @@ fn dynamic_effects_apply_city_and_diplomacy_changes() {
                     id: "apply".to_string(),
                     label: "应用".to_string(),
                     description: "应用动态效果".to_string(),
+                    outcome_text: String::new(),
                     requirements: EventChoiceRequirements::default(),
                     effects: EventChoiceEffects {
                         dynamic: vec![
@@ -3038,7 +3056,7 @@ fn save_load_preserves_dynamic_event_metadata_and_cooldowns() {
     let manager = SaveManager::new(temp.path());
     let mut game = sample_game();
     let deadline_turn = game.turn + 1;
-    record_game_event_with_metadata(
+    let event_id = record_game_event_with_metadata(
         &mut game,
         GameEventDraft {
             kind: GameEventKind::Diplomacy,
@@ -3057,6 +3075,7 @@ fn save_load_preserves_dynamic_event_metadata_and_cooldowns() {
                     id: "mobilize".to_string(),
                     label: "整兵示威".to_string(),
                     description: "关系 -8。".to_string(),
+                    outcome_text: String::new(),
                     requirements: EventChoiceRequirements::default(),
                     effects: EventChoiceEffects {
                         dynamic: vec![DynamicEventEffect {
@@ -3078,7 +3097,7 @@ fn save_load_preserves_dynamic_event_metadata_and_cooldowns() {
         .save_slot("dynamic_events", "动态事件", &game)
         .unwrap();
     let loaded = manager.load_slot("dynamic_events").unwrap();
-    let event = &loaded.events[0];
+    let event = loaded.events.iter().find(|event| event.id == event_id).unwrap();
 
     assert_eq!(event.template_id.as_deref(), Some("border_dispute"));
     assert_eq!(event.related_faction_id.as_deref(), Some("cao_cao"));
@@ -3173,7 +3192,6 @@ fn famine_expiry_applies_default_choice() {
         let city = game.cities.get_mut("pingyuan").unwrap();
         city.food = 150;
         city.gold = 200;
-        city.population = 50_000;
         city.order = 40;
     }
     resolve_empty_turn_with_history(&mut game, &catalog);
@@ -3184,7 +3202,10 @@ fn famine_expiry_applies_default_choice() {
     game.turn += 1;
     expire_due_event_decisions(&mut game);
 
-    assert_eq!(game.cities["pingyuan"].population, before_population - 500);
+    assert_eq!(
+        game.cities["pingyuan"].population,
+        before_population - before_population / 100
+    );
     assert_eq!(game.cities["pingyuan"].order, before_order - 10);
     assert!(matches!(
         game.events
@@ -3275,6 +3296,29 @@ fn turn_report_includes_monthly_and_state_summaries() {
 }
 
 #[test]
+fn turn_report_sums_city_grain_above_the_per_city_integer_limit() {
+    let mut game = sample_game();
+    for id in ["pingyuan", "xiapi"] {
+        game.cities.get_mut(id).unwrap().food = 1_200_000_000;
+    }
+
+    let report = resolve_command_batch(&mut game, Vec::new());
+    let grain = game
+        .cities_for_faction("liu_bei")
+        .iter()
+        .map(|city| i64::from(city.food))
+        .sum::<i64>();
+    assert!(grain > i64::from(i32::MAX));
+    assert!(
+        report
+            .entries
+            .iter()
+            .any(|entry| entry.message.contains("玩家控制")
+                && entry.message.contains(&format!("粮 {grain}，")))
+    );
+}
+
+#[test]
 fn owning_all_cities_triggers_victory() {
     let mut game = sample_game();
     for city in game.cities.values_mut() {
@@ -3284,6 +3328,52 @@ fn owning_all_cities_triggers_victory() {
     resolve_command_batch(&mut game, Vec::new());
 
     assert!(matches!(game.status, GameStatus::Victory { .. }));
+}
+
+#[test]
+fn finished_games_do_not_resolve_commands_income_research_or_events_again() {
+    struct UnexpectedAi;
+    impl AiProvider for UnexpectedAi {
+        fn decide(&self, _: AiDecisionRequest) -> AiDecisionResponse {
+            panic!("AI must not run after the game ends");
+        }
+    }
+
+    let catalog = SqliteHistoricalCatalog::in_memory_from_seed().unwrap();
+    for status in [
+        GameStatus::Victory {
+            reason: "统一天下".to_string(),
+        },
+        GameStatus::Defeat {
+            reason: "失去全部城池".to_string(),
+        },
+    ] {
+        let mut game = sample_game();
+        game.status = status;
+        game.technologies.clear();
+        game.pending_commands
+            .push(command("pingyuan", "liu_bei", CommandKind::Train));
+        let before = game.clone();
+        let commands = game.pending_commands.clone();
+        let report = resolve_command_batch(&mut game, commands.clone());
+        assert!(report_messages(&report).contains("游戏已经结束"));
+        assert_eq!(game, before);
+        resolve_command_batch_with_history(&mut game, commands, &catalog);
+        assert_eq!(game, before);
+        finish_turn_with_ai(&mut game, &UnexpectedAi);
+        assert_eq!(game, before);
+        finish_turn_with_ai_with_history(&mut game, &UnexpectedAi, &catalog);
+        assert_eq!(game, before);
+        finish_turn_with_ai_with_generation(&mut game, &UnexpectedAi, &RuleBasedChildGenerator);
+        assert_eq!(game, before);
+        finish_turn_with_ai_with_history_and_generation(
+            &mut game,
+            &UnexpectedAi,
+            &catalog,
+            &RuleBasedChildGenerator,
+        );
+        assert_eq!(game, before);
+    }
 }
 
 #[test]
@@ -3431,6 +3521,8 @@ fn divorce_removes_historical_spouse_relationships_from_profiles() {
         native_place: None,
         birth_year: Some(178),
         death_year: None,
+        birth_year_estimated: false,
+        death_year_estimated: false,
         gender: OfficerGender::Female,
         stats: liu_stats,
         tags: Vec::new(),
@@ -3510,11 +3602,13 @@ fn annual_birth_creates_minor_child_with_parent_relationships() {
         },
     );
 
-    let child = game
-        .officers
-        .values()
-        .find(|officer| officer.status == OfficerStatus::Minor)
+    let mother_children = child_ids_for_parent(&game, "lady_gan");
+    let child_id = child_ids_for_parent(&game, "liu_bei")
+        .into_iter()
+        .find(|id| mother_children.contains(id) && game.officers[id].birth_year == 200)
         .unwrap();
+    let child = &game.officers[&child_id];
+    assert_eq!(child.status, OfficerStatus::Minor);
     assert!(child.name.starts_with('刘'));
     assert_eq!(child.birth_year, 200);
     assert!(child.stats.leadership >= 1 && child.stats.leadership <= 100);

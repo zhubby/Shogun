@@ -46,6 +46,7 @@ impl GameSettings {
 #[serde(default)]
 pub(super) struct GeneralSettings {
     pub(super) ui_language: UiLanguage,
+    pub(super) reduce_motion: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -213,7 +214,7 @@ impl DisplaySettings {
         if self.display_mode == DisplayMode::Windowed {
             window
                 .resolution
-                .set(self.resolution.width as f32, self.resolution.height as f32);
+                .set_physical_resolution(self.resolution.width, self.resolution.height);
         }
     }
 
@@ -256,6 +257,16 @@ impl DisplayResolution {
     fn is_preset(self) -> bool {
         DISPLAY_RESOLUTION_PRESETS.contains(&self)
     }
+
+    fn setting_label(self) -> String {
+        match (self.width, self.height) {
+            (1280, 720) => "720p · 1280 × 720".into(),
+            (1920, 1080) => "1080p · 1920 × 1080".into(),
+            (2560, 1440) => "2K · 2560 × 1440".into(),
+            (3840, 2160) => "4K · 3840 × 2160".into(),
+            (width, height) => format!("{width} × {height}"),
+        }
+    }
 }
 
 impl Default for DisplayResolution {
@@ -270,7 +281,7 @@ impl std::fmt::Display for DisplayResolution {
     }
 }
 
-const DISPLAY_RESOLUTION_PRESETS: [DisplayResolution; 7] = [
+const DISPLAY_RESOLUTION_PRESETS: [DisplayResolution; 8] = [
     DisplayResolution::new(1024, 768),
     DisplayResolution::new(1280, 720),
     DisplayResolution::new(1280, 820),
@@ -278,6 +289,7 @@ const DISPLAY_RESOLUTION_PRESETS: [DisplayResolution; 7] = [
     DisplayResolution::new(1600, 900),
     DisplayResolution::new(1920, 1080),
     DisplayResolution::new(2560, 1440),
+    DisplayResolution::new(3840, 2160),
 ];
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -320,6 +332,9 @@ impl GameSettingsStore {
     }
 
     pub(super) fn default_path() -> PathBuf {
+        if let Some(path) = crate::game::profile_data_dir() {
+            return path.join("settings.json");
+        }
         ProjectDirs::from("", "", "Shogun")
             .map(|dirs| dirs.config_dir().join("settings.json"))
             .unwrap_or_else(|| PathBuf::from(".shogun_settings.json"))
@@ -527,7 +542,6 @@ pub(super) fn settings_controls(
         match ui_state.settings_tab {
             SettingsTab::Display => display_settings_controls(ui, ui_state, t),
             SettingsTab::Audio => audio_settings_controls(ui, ui_state, t),
-            SettingsTab::Language => language_settings_controls(ui, ui_state, t),
             SettingsTab::Gameplay => gameplay_settings_controls(ui, ui_state, t),
             SettingsTab::Shortcuts => shortcut_settings_controls(ui, ui_state, t),
             SettingsTab::Ai => ai_settings_controls(ui, ui_state, t),
@@ -581,11 +595,6 @@ fn settings_tabs(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Translator) 
         );
         ui.selectable_value(
             &mut ui_state.settings_tab,
-            SettingsTab::Language,
-            t.text("settings-tab-language"),
-        );
-        ui.selectable_value(
-            &mut ui_state.settings_tab,
             SettingsTab::Gameplay,
             t.text("settings-tab-gameplay"),
         );
@@ -608,17 +617,22 @@ fn display_settings_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &
             ui.label(
                 egui::RichText::new(t.text("settings-display-resolution")).color(war_text_muted()),
             );
-            egui::ComboBox::from_id_salt("display_resolution")
-                .selected_text(ui_state.pending_settings.display.resolution.to_string())
-                .show_ui(ui, |ui| {
-                    for resolution in DisplayResolution::presets() {
-                        ui.selectable_value(
-                            &mut ui_state.pending_settings.display.resolution,
-                            *resolution,
-                            resolution.to_string(),
-                        );
-                    }
-                });
+            let display = &mut ui_state.pending_settings.display;
+            let native = display.display_mode == DisplayMode::BorderlessFullscreen;
+            ui.add_enabled_ui(!native, |ui| {
+                egui::ComboBox::from_id_salt("display_resolution")
+                    .selected_text(display.resolution.setting_label())
+                    .show_ui(ui, |ui| {
+                        for &resolution in DisplayResolution::presets() {
+                            ui.selectable_value(&mut display.resolution, resolution, resolution.setting_label());
+                        }
+                    });
+            });
+            if native {
+                ui.colored_label(war_text_muted(), t.text("settings-native-resolution"));
+            } else if display.display_mode == DisplayMode::Windowed {
+                ui.colored_label(war_text_muted(), t.text("settings-window-fit"));
+            }
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -636,6 +650,10 @@ fn display_settings_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &
             &mut ui_state.pending_settings.display.vsync,
             t.text("settings-vsync"),
         );
+        ui.checkbox(
+            &mut ui_state.pending_settings.general.reduce_motion,
+            t.text("settings-reduce-motion"),
+        );
     });
 }
 
@@ -645,11 +663,7 @@ fn audio_settings_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Tr
             ui.label(egui::RichText::new(t.text("settings-master-volume")).color(war_text_muted()));
             let mut volume = ui_state.pending_settings.audio.master_volume;
             let changed = ui
-                .add(
-                    egui::Slider::new(&mut volume, 0.0..=1.0)
-                        .show_value(false)
-                        .fixed_decimals(0),
-                )
+                .add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false))
                 .changed();
             if changed {
                 ui_state.pending_settings.audio.master_volume = normalize_master_volume(volume);
@@ -701,25 +715,6 @@ fn audio_settings_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Tr
             );
         }
     });
-}
-
-fn language_settings_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Translator) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(t.text("settings-ui-language")).color(war_text_muted()));
-        egui::ComboBox::from_id_salt("ui_language")
-            .width(180.0)
-            .selected_text(ui_state.pending_settings.general.ui_language.label())
-            .show_ui(ui, |ui| {
-                for language in UiLanguage::available() {
-                    ui.selectable_value(
-                        &mut ui_state.pending_settings.general.ui_language,
-                        *language,
-                        language.label(),
-                    );
-                }
-            });
-    });
-    ui.colored_label(war_text_muted(), t.text("settings-language-apply-hint"));
 }
 
 fn gameplay_settings_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Translator) {
@@ -1072,7 +1067,8 @@ mod tests {
         let store = GameSettingsStore::new(temp.path().join("settings.json"));
         let settings = GameSettings {
             general: GeneralSettings {
-                ui_language: UiLanguage::English,
+                ui_language: UiLanguage::SimplifiedChinese,
+                reduce_motion: true,
             },
             display: DisplaySettings {
                 resolution: DisplayResolution::new(1600, 900),
@@ -1319,7 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn general_ui_language_loads_from_settings() {
+    fn legacy_english_settings_load_in_chinese_without_resetting_other_preferences() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.json");
         fs::write(
@@ -1332,7 +1328,7 @@ mod tests {
     "vsync": true
   },
   "audio": {
-    "master_volume": 1.0,
+    "master_volume": 0.42,
     "output_device_name": null
   }
 }"#,
@@ -1342,8 +1338,49 @@ mod tests {
 
         let loaded = store.load();
 
-        assert_eq!(loaded.settings.general.ui_language, UiLanguage::English);
+        assert_eq!(
+            loaded.settings.general.ui_language,
+            UiLanguage::SimplifiedChinese
+        );
+        assert_eq!(
+            loaded.settings.display.resolution,
+            DisplayResolution::new(1280, 820)
+        );
+        assert_eq!(loaded.settings.audio.master_volume, 0.42);
+        store.save(loaded.settings.clone()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert_eq!(written["general"]["ui_language"], "zh-CN");
+        assert!((written["audio"]["master_volume"].as_f64().unwrap() - 0.42).abs() < 0.0001);
         assert!(loaded.message.is_none());
+    }
+
+    #[test]
+    fn opening_audio_controls_preserves_fractional_volume_without_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GameSettingsStore::new(temp.path().join("settings.json"));
+        let mut state = GameUiState::new(
+            store.clone(),
+            LoadedGameSettings::loaded(GameSettings::default()),
+        );
+        let translator = Translator::new(UiLanguage::SimplifiedChinese);
+        for volume in [0.0, 0.01, 0.42, 0.4242, 0.5, 0.99, 1.0] {
+            state.applied_settings.audio.master_volume = volume;
+            state.pending_settings = state.applied_settings.clone();
+            let context = egui::Context::default();
+            for _ in 0..3 {
+                let _ = context.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        audio_settings_controls(ui, &mut state, &translator);
+                    });
+                });
+                assert_eq!(
+                    state.pending_settings, state.applied_settings,
+                    "volume {volume}"
+                );
+            }
+        }
+        assert!(!store.path().exists());
     }
 
     #[test]
@@ -1468,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn applying_windowed_settings_preserves_logical_size_on_scaled_displays() {
+    fn applying_windowed_settings_preserves_selected_pixel_resolution_on_scaled_displays() {
         let settings = DisplaySettings {
             resolution: DisplayResolution::new(1600, 900),
             display_mode: DisplayMode::Windowed,
@@ -1482,9 +1519,9 @@ mod tests {
 
         settings.apply_to_window(&mut window);
 
-        assert_eq!(window.resolution.width(), 1600.0);
-        assert_eq!(window.resolution.height(), 900.0);
-        assert_eq!(window.resolution.physical_width(), 3200);
-        assert_eq!(window.resolution.physical_height(), 1800);
+        assert_eq!(window.resolution.width(), 800.0);
+        assert_eq!(window.resolution.height(), 450.0);
+        assert_eq!(window.resolution.physical_width(), 1600);
+        assert_eq!(window.resolution.physical_height(), 900);
     }
 }

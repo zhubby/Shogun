@@ -4,13 +4,15 @@ use egui_extras::{Column, TableBuilder};
 use std::cmp::Ordering;
 
 use super::super::HUD_MARGIN;
+use super::super::actions::open_city;
 use super::super::i18n::{Translator, args};
 use super::super::labels::{
-    development_focus_label, diplomacy_action_label, diplomacy_label, facility_kind_label,
-    troop_kind_label,
+    development_focus_label, diplomacy_action_label, facility_kind_label, troop_kind_label,
 };
 use super::super::map::faction_color;
-use super::super::state::{FactionOverviewSort, FactionOverviewSortColumn, GameUiState};
+use super::super::state::{
+    CityPanelTab, CommandAction, FactionOverviewSort, FactionOverviewSortColumn, GameUiState,
+};
 use super::super::style::{
     modal_title_bar, war_danger, war_gold, war_panel_frame, war_sub_panel_frame, war_success,
     war_text_muted, war_warning,
@@ -273,6 +275,7 @@ fn faction_detail_modal(
         .clamp(520.0, 740.0)
         .min((screen.height() - HUD_MARGIN * 2.0).max(320.0));
     let mut close_requested = false;
+    let mut resupply_draft = None;
 
     egui::Area::new(egui::Id::new("hud_faction_detail"))
         .order(egui::Order::Foreground)
@@ -305,6 +308,11 @@ fn faction_detail_modal(
                             columns[0].add_space(8.0);
                             faction_technology_section(&mut columns[0], &snapshot, t);
 
+                            if !snapshot.army_movements.is_empty() {
+                                resupply_draft =
+                                    faction_armies_section(&mut columns[1], game, &snapshot, t);
+                                columns[1].add_space(8.0);
+                            }
                             faction_cities_section(&mut columns[1], &snapshot, t);
                             columns[1].add_space(8.0);
                             faction_officers_section(&mut columns[1], &snapshot, t);
@@ -317,9 +325,79 @@ fn faction_detail_modal(
             });
         });
 
-    if close_requested {
+    if let Some((commander_id, source)) = resupply_draft {
+        open_resupply_draft(ui_state, commander_id, source);
+    } else if close_requested {
         ui_state.faction_detail_id = None;
     }
+}
+
+fn faction_armies_section(
+    ui: &mut egui::Ui,
+    game: &GameState,
+    snapshot: &FactionDetailSnapshot,
+    t: &Translator,
+) -> Option<(OfficerId, ExpeditionResupplySource)> {
+    let mut chosen = None;
+    war_sub_panel_frame().show(ui, |ui| {
+        detail_section_title(ui, &t.text("faction-detail-army-movements"));
+        egui::ScrollArea::vertical()
+            .id_salt(("faction_army_movements", &snapshot.id))
+            .max_height(176.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (index, row) in snapshot.army_movements.iter().enumerate() {
+                    if index > 0 {
+                        ui.separator();
+                    }
+                    ui.colored_label(war_text_muted(), &row.label);
+                    if let Some(commander_id) = &row.resupply_commander_id {
+                        ui.push_id(commander_id, |ui| {
+                            ui.menu_button(t.text("faction-detail-resupply-open"), |ui| {
+                                let sources = expedition_resupply_sources(game, commander_id);
+                                if sources.is_empty() {
+                                    ui.label(t.text("faction-detail-resupply-empty"));
+                                }
+                                for source in sources {
+                                    let label = t.text_args(
+                                        "faction-detail-resupply-source",
+                                        &args([
+                                            ("city", city_name(game, &source.city_id)),
+                                            ("officer", officer_name(game, &source.officer_id, t)),
+                                            ("food", source.available_food.to_string()),
+                                        ]),
+                                    );
+                                    if ui.button(label).clicked() {
+                                        chosen = Some((commander_id.clone(), source));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+    });
+    chosen
+}
+
+fn open_resupply_draft(
+    state: &mut GameUiState,
+    commander_id: OfficerId,
+    source: ExpeditionResupplySource,
+) {
+    state.faction_overview_open = false;
+    state.faction_detail_id = None;
+    state.city_list_open = false;
+    state
+        .selected_officers
+        .insert(source.city_id.clone(), source.officer_id);
+    open_city(state, source.city_id);
+    state.selected_city_tab = CityPanelTab::Military;
+    state.selected_command_action = CommandAction::ResupplyExpedition;
+    state.selected_resupply_target = Some(commander_id);
+    state.resupply_context = None;
+    state.resupply_food = 0;
 }
 
 fn faction_detail_header(ui: &mut egui::Ui, snapshot: &FactionDetailSnapshot, t: &Translator) {
@@ -386,7 +464,7 @@ fn faction_identity_section(ui: &mut egui::Ui, snapshot: &FactionDetailSnapshot,
             ui.painter().rect_stroke(
                 rect,
                 3.0,
-                egui::Stroke::new(1.0, war_gold()),
+                egui::Stroke::new(1.0_f32, war_gold()),
                 egui::StrokeKind::Inside,
             );
         });
@@ -603,6 +681,13 @@ fn faction_diplomacy_section(ui: &mut egui::Ui, snapshot: &FactionDetailSnapshot
 }
 
 fn faction_actions_section(ui: &mut egui::Ui, snapshot: &FactionDetailSnapshot, t: &Translator) {
+    if !snapshot.army_movements.is_empty()
+        && snapshot.pending_commands.is_empty()
+        && snapshot.pending_diplomacy.is_empty()
+        && snapshot.recruitments.is_empty()
+    {
+        return;
+    }
     war_sub_panel_frame().show(ui, |ui| {
         detail_section_title(ui, &t.text("faction-detail-section-actions"));
         let mut any = false;
@@ -618,14 +703,6 @@ fn faction_actions_section(ui: &mut egui::Ui, snapshot: &FactionDetailSnapshot, 
             any = true;
             ui.label(egui::RichText::new(t.text("faction-detail-pending-diplomacy")).strong());
             for action in &snapshot.pending_diplomacy {
-                ui.colored_label(war_text_muted(), action);
-            }
-            ui.add_space(4.0);
-        }
-        if !snapshot.army_movements.is_empty() {
-            any = true;
-            ui.label(egui::RichText::new(t.text("faction-detail-army-movements")).strong());
-            for action in &snapshot.army_movements {
                 ui.colored_label(war_text_muted(), action);
             }
             ui.add_space(4.0);
@@ -782,7 +859,7 @@ pub(in crate::core::hud) struct FactionDetailSnapshot {
     technology: FactionDetailTechnology,
     pending_commands: Vec<String>,
     pending_diplomacy: Vec<String>,
-    army_movements: Vec<String>,
+    army_movements: Vec<FactionArmyMovement>,
     recruitments: Vec<String>,
 }
 
@@ -843,6 +920,12 @@ struct FactionDetailTechnology {
     funded_count: usize,
     completed_count: usize,
     completed_names: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FactionArmyMovement {
+    label: String,
+    resupply_commander_id: Option<OfficerId>,
 }
 
 pub(in crate::core::hud) fn faction_detail_snapshot(
@@ -965,11 +1048,11 @@ fn faction_detail_officers(
                     .map(|city| city.name.clone())
                     .unwrap_or_else(|| t.text("officer-city-unassigned")),
                 loyalty: officer.loyalty,
-                leadership: officer.stats.leadership,
-                strength: officer.stats.strength,
-                intelligence: officer.stats.intelligence,
-                politics: officer.stats.politics,
-                charm: officer.stats.charm,
+                leadership: officer.effective_stats().leadership,
+                strength: officer.effective_stats().strength,
+                intelligence: officer.effective_stats().intelligence,
+                politics: officer.effective_stats().politics,
+                charm: officer.effective_stats().charm,
                 rank_score: officer_rank_score(game, faction, officer),
             }
         })
@@ -1175,7 +1258,11 @@ fn diplomacy_bundle_summary(bundle: &ResourceBundle, t: &Translator) -> String {
     )
 }
 
-fn faction_army_movements(game: &GameState, faction_id: &str, t: &Translator) -> Vec<String> {
+fn faction_army_movements(
+    game: &GameState,
+    faction_id: &str,
+    t: &Translator,
+) -> Vec<FactionArmyMovement> {
     game.army_movements
         .iter()
         .filter(|movement| movement.issuer_faction_id == faction_id)
@@ -1183,6 +1270,7 @@ fn faction_army_movements(game: &GameState, faction_id: &str, t: &Translator) ->
             let kind = match movement.kind {
                 ArmyMovementKind::Transfer => t.text("command-transfer"),
                 ArmyMovementKind::Expedition => t.text("command-expedition"),
+                ArmyMovementKind::Retreat => t.text("command-recall"),
             };
             let source = game
                 .cities
@@ -1195,7 +1283,7 @@ fn faction_army_movements(game: &GameState, faction_id: &str, t: &Translator) ->
                 .map(|city| city.name.clone())
                 .unwrap_or_else(|| movement.target_city_id.clone());
             let commander = officer_name(game, &movement.commander_id, t);
-            t.text_args(
+            let travel = t.text_args(
                 "faction-detail-army-line",
                 &args([
                     ("kind", kind),
@@ -1203,9 +1291,60 @@ fn faction_army_movements(game: &GameState, faction_id: &str, t: &Translator) ->
                     ("target", target),
                     ("commander", commander),
                     ("troops", movement.troops.total().to_string()),
-                    ("arrival", movement.arrival_turn.to_string()),
                 ]),
-            )
+            );
+            let travel = format!(
+                "{travel} · {}",
+                super::super::labels::army_movement_status_label(game, movement, t)
+            );
+            let travel = if movement.kind == ArmyMovementKind::Transfer {
+                travel
+            } else {
+                let monthly = expedition_monthly_supply_for_troops(movement.troops);
+                format!(
+                    "{travel} · {}",
+                    t.text_args(
+                        "army-food-status",
+                        &args([
+                            ("food", movement.food_supply.to_string()),
+                            ("monthly", monthly.to_string()),
+                            ("months", (movement.food_supply / monthly).to_string()),
+                        ])
+                    )
+                )
+            };
+            let travel = if movement.stock.is_empty() {
+                travel
+            } else {
+                format!(
+                    "{travel} · {}",
+                    t.text_args(
+                        "transfer-stock-summary",
+                        &args([("goods", movement.stock.summary())])
+                    )
+                )
+            };
+            let label = if movement.cargo.is_empty() {
+                travel
+            } else {
+                format!(
+                    "{travel} · {}",
+                    diplomacy_bundle_summary(&movement.cargo, t)
+                )
+            };
+            let resupply_commander_id = (game.status == GameStatus::Running
+                && faction_id == game.player_faction_id
+                && movement.kind == ArmyMovementKind::Expedition
+                && movement
+                    .siege_started_turn
+                    .is_some_and(|turn| turn <= game.turn)
+                && movement.arrival_turn <= game.turn
+                && !movement.troops.is_empty())
+            .then(|| movement.commander_id.clone());
+            FactionArmyMovement {
+                label,
+                resupply_commander_id,
+            }
         })
         .collect()
 }
@@ -1237,6 +1376,19 @@ fn faction_recruitments(game: &GameState, faction_id: &str, t: &Translator) -> V
 
 fn command_summary(game: &GameState, command: &Command, t: &Translator) -> String {
     match &command.kind {
+        CommandKind::RecallExpedition => t.text("command-recall"),
+        CommandKind::ResupplyExpedition {
+            target_commander_id,
+            ..
+        } => format!(
+            "{} · {}",
+            super::super::city_panel::command_title(command, t),
+            t.text_args(
+                "resupply-preview-target",
+                &args([("officer", officer_name(game, target_commander_id, t))]),
+            ),
+        ),
+        CommandKind::Sortie { .. } => super::super::city_panel::command_title(command, t),
         CommandKind::Develop { focus } => t.text_args(
             "command-title-develop",
             &args([("focus", development_focus_label(t, focus))]),
@@ -1244,6 +1396,10 @@ fn command_summary(game: &GameState, command: &Command, t: &Translator) -> Strin
         CommandKind::UpgradeCityCore => t.text("command-upgrade-core"),
         CommandKind::BuildFacility { kind } => t.text_args(
             "command-title-build-facility",
+            &args([("facility", facility_kind_label(t, *kind))]),
+        ),
+        CommandKind::DemolishFacility { kind } => t.text_args(
+            "command-title-demolish-facility",
             &args([("facility", facility_kind_label(t, *kind))]),
         ),
         CommandKind::Recruit { kind, amount } => t.text_args(
@@ -1254,6 +1410,15 @@ fn command_summary(game: &GameState, command: &Command, t: &Translator) -> Strin
             ]),
         ),
         CommandKind::Train => t.text("command-train"),
+        CommandKind::Study { .. } | CommandKind::SellGrain { .. } => {
+            super::super::city_panel::command_title(command, t)
+        }
+        CommandKind::Provision { item, action } => {
+            super::super::labels::provision_label(t, *item, *action)
+        }
+        CommandKind::Outfit { equipment, action } => {
+            super::super::labels::outfit_label(t, *equipment, *action)
+        }
         CommandKind::AppointGovernor { target_officer_id } => t.text_args(
             "command-appoint-target",
             &args([
@@ -1267,25 +1432,9 @@ fn command_summary(game: &GameState, command: &Command, t: &Translator) -> Strin
                 ),
             ]),
         ),
-        CommandKind::Transfer {
-            target_city_id,
-            troops,
-            ..
-        } => {
-            t.text_args(
-                "command-title-transfer",
-                &args([(
-                    "troops",
-                    t.text_args(
-                        "troop-pool-short",
-                        &args([
-                            ("infantry", troops.infantry.to_string()),
-                            ("cavalry", troops.cavalry.to_string()),
-                            ("archers", troops.archers.to_string()),
-                        ]),
-                    ),
-                )]),
-            ) + &format!(" -> {}", city_name(game, target_city_id))
+        CommandKind::Transfer { target_city_id, .. } => {
+            super::super::labels::transfer_command_label(t, command)
+                + &format!(" -> {}", city_name(game, target_city_id))
         }
         CommandKind::Expedition {
             target_city_id,
@@ -1312,15 +1461,6 @@ fn command_summary(game: &GameState, command: &Command, t: &Translator) -> Strin
                     ),
                 )]),
             ) + &format!(" -> {}", city_name(game, target_city_id))
-        }
-        CommandKind::Diplomacy {
-            target_faction_id,
-            proposal,
-        } => {
-            t.text_args(
-                "command-title-diplomacy",
-                &args([("proposal", diplomacy_label(t, proposal))]),
-            ) + &format!(" -> {}", faction_name(game, target_faction_id))
         }
     }
 }
@@ -1650,6 +1790,9 @@ mod tests {
             submitted_turn: game.turn,
         });
         game.army_movements.push(ArmyMovement {
+            cargo: ResourceBundle::default(),
+            stock: Default::default(),
+            stock_delivery_waiting: false,
             kind: ArmyMovementKind::Transfer,
             issuer_faction_id: faction_id.clone(),
             source_city_id: "pingyuan".to_string(),
@@ -1691,9 +1834,44 @@ mod tests {
         assert_eq!(snapshot.pending_diplomacy.len(), 1);
         assert!(snapshot.pending_diplomacy[0].contains("借道"));
         assert_eq!(snapshot.army_movements.len(), 1);
-        assert!(snapshot.army_movements[0].contains("刘备"));
+        assert!(snapshot.army_movements[0].label.contains("刘备"));
+        assert_eq!(snapshot.army_movements[0].resupply_commander_id, None);
         assert_eq!(snapshot.recruitments.len(), 1);
         assert!(snapshot.recruitments[0].contains("赵云"));
+    }
+
+    #[test]
+    fn choosing_a_supply_city_opens_the_matching_order_draft() {
+        let mut state = ui_state_with_game();
+        state.faction_overview_open = true;
+        state.faction_detail_id = Some("liu_bei".into());
+        state.selected_resupply_target = Some("liu_bei".into());
+        state.resupply_food = 50;
+        let before = state.game.clone();
+
+        open_resupply_draft(
+            &mut state,
+            "guan_yu".into(),
+            ExpeditionResupplySource {
+                city_id: "pingyuan".into(),
+                officer_id: "liu_bei".into(),
+                available_food: 400,
+            },
+        );
+
+        assert_eq!(state.game, before);
+        assert!(state.city_drawer_open);
+        assert!(!state.faction_overview_open);
+        assert!(state.faction_detail_id.is_none());
+        assert_eq!(state.selected_city_id.as_deref(), Some("pingyuan"));
+        assert_eq!(state.selected_city_tab, CityPanelTab::Military);
+        assert_eq!(
+            state.selected_command_action,
+            CommandAction::ResupplyExpedition
+        );
+        assert_eq!(state.selected_officers["pingyuan"], "liu_bei");
+        assert_eq!(state.selected_resupply_target.as_deref(), Some("guan_yu"));
+        assert_eq!(state.resupply_food, 0);
     }
 
     #[test]

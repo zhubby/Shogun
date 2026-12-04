@@ -1,16 +1,21 @@
 use crate::game::{dismiss_event_popup, popup_event_id};
-use bevy::prelude::{ButtonInput, KeyCode};
+use bevy::prelude::KeyCode;
 use bevy_egui::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use super::MAP_ZOOM_STEP;
 use super::actions::{
-    clear_pending_commands, finish_current_turn, open_city, request_return_main_menu,
+    clear_pending_commands, open_city, request_end_month, request_return_main_menu,
 };
+use super::hud::toggle_event_center;
 use super::i18n::{Translator, args};
 use super::map::{reset_map_view, zoom_map};
 use super::state::{GameUiState, Screen};
+
+mod input;
+pub(super) use input::ShortcutInput;
+use input::ShortcutPress;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShortcutAction {
@@ -303,11 +308,13 @@ impl ShortcutSettings {
         *self.binding_mut(action) = action.default_binding();
     }
 
-    fn action_for_input(&self, input: &ButtonInput<KeyCode>) -> Option<ShortcutAction> {
-        ShortcutAction::all()
-            .iter()
-            .copied()
-            .find(|action| self.binding(*action).is_triggered(input))
+    fn action_for_input(&self, input: &[ShortcutPress]) -> Option<ShortcutAction> {
+        input.iter().find_map(|press| {
+            ShortcutAction::all()
+                .iter()
+                .copied()
+                .find(|action| self.binding(*action).is_triggered(press))
+        })
     }
 }
 
@@ -483,28 +490,22 @@ impl ShortcutBinding {
         Ok(self)
     }
 
-    fn is_triggered(&self, input: &ButtonInput<KeyCode>) -> bool {
-        let Some(key) = self.key_code() else {
-            return false;
-        };
-        input.just_pressed(key) && self.modifiers_match(input)
+    fn is_triggered(&self, press: &ShortcutPress) -> bool {
+        self.key_code() == Some(press.key)
+            && self.ctrl == press.modifiers.ctrl
+            && self.shift == press.modifiers.shift
+            && self.alt == press.modifiers.alt
+            && self.super_key == press.modifiers.super_key
     }
 
     fn key_code(&self) -> Option<KeyCode> {
         self.key.as_deref().and_then(key_code_from_name)
     }
-
-    fn modifiers_match(&self, input: &ButtonInput<KeyCode>) -> bool {
-        self.ctrl == input.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
-            && self.shift == input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
-            && self.alt == input.any_pressed([KeyCode::AltLeft, KeyCode::AltRight])
-            && self.super_key == input.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight])
-    }
 }
 
 pub(super) fn handle_shortcut_input(
     ctx: &egui::Context,
-    input: &ButtonInput<KeyCode>,
+    input: &[ShortcutPress],
     ui_state: &mut GameUiState,
 ) {
     if handle_shortcut_capture(input, ui_state) {
@@ -526,12 +527,12 @@ pub(super) fn handle_shortcut_input(
     }
 }
 
-fn handle_shortcut_capture(input: &ButtonInput<KeyCode>, ui_state: &mut GameUiState) -> bool {
+fn handle_shortcut_capture(input: &[ShortcutPress], ui_state: &mut GameUiState) -> bool {
     let Some(action) = ui_state.shortcut_capture_action else {
         return false;
     };
     let t = Translator::new(ui_state.pending_settings.general.ui_language);
-    match binding_from_just_pressed_input(input) {
+    match binding_from_key_presses(input) {
         Ok(Some(binding)) => {
             let display = binding
                 .display_name()
@@ -555,33 +556,28 @@ fn handle_shortcut_capture(input: &ButtonInput<KeyCode>, ui_state: &mut GameUiSt
     true
 }
 
-fn binding_from_just_pressed_input(
-    input: &ButtonInput<KeyCode>,
+fn binding_from_key_presses(
+    input: &[ShortcutPress],
 ) -> Result<Option<ShortcutBinding>, CaptureError> {
-    let mut just_pressed = input.get_just_pressed().copied().collect::<Vec<_>>();
-    if just_pressed.is_empty() {
+    if input.is_empty() {
         return Ok(None);
     }
-    just_pressed.sort();
-    let Some(key) = just_pressed
-        .iter()
-        .copied()
-        .find(|key| !is_modifier_key(*key))
-    else {
+    let Some(press) = input.iter().find(|press| !is_modifier_key(press.key)) else {
         return Err(CaptureError::ModifierOnly);
     };
-    let Some(name) = key_code_name(key) else {
-        return Err(CaptureError::UnsupportedKey(format!("{key:?}")));
+    let Some(name) = key_code_name(press.key) else {
+        return Err(CaptureError::UnsupportedKey(format!("{:?}", press.key)));
     };
     Ok(Some(ShortcutBinding {
         key: Some(name.to_string()),
-        ctrl: input.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]),
-        shift: input.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]),
-        alt: input.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]),
-        super_key: input.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]),
+        ctrl: press.modifiers.ctrl,
+        shift: press.modifiers.shift,
+        alt: press.modifiers.alt,
+        super_key: press.modifiers.super_key,
     }))
 }
 
+#[derive(Debug)]
 enum CaptureError {
     ModifierOnly,
     UnsupportedKey(String),
@@ -593,6 +589,17 @@ pub(super) fn close_top_panel(ui_state: &mut GameUiState) -> bool {
     }
     if ui_state.settings_open {
         ui_state.settings_open = false;
+        return true;
+    }
+    if ui_state.screen == Screen::InGame && std::mem::take(&mut ui_state.end_month_confirm_open) {
+        return true;
+    }
+    if ui_state.screen == Screen::InGame && ui_state.campaign_result_open {
+        ui_state.campaign_result_open = false;
+        return true;
+    }
+    if ui_state.screen == Screen::InGame && ui_state.briefing_open {
+        ui_state.briefing_open = false;
         return true;
     }
     if ui_state.officer_edit_open {
@@ -619,19 +626,26 @@ pub(super) fn close_top_panel(ui_state: &mut GameUiState) -> bool {
     if ui_state.screen != Screen::InGame {
         return false;
     }
+    if ui_state.report_archive.take().is_some() {
+        return true;
+    }
     if ui_state.turn_summary_open {
-        ui_state.turn_summary_open = false;
-        ui_state.turn_summary_report_index = None;
+        ui_state.close_turn_summary();
         return true;
     }
     if ui_state.return_main_menu_confirm_open {
         ui_state.return_main_menu_confirm_open = false;
         return true;
     }
-    if let Some(event_id) = ui_state
-        .game
-        .as_ref()
-        .and_then(|game| popup_event_id(game).map(str::to_string))
+    if ui_state.pending_orders_open {
+        ui_state.pending_orders_open = false;
+        return true;
+    }
+    if !ui_state.blocks_event_popup()
+        && let Some(event_id) = ui_state
+            .game
+            .as_ref()
+            .and_then(|game| popup_event_id(game).map(str::to_string))
         && let Some(game) = &mut ui_state.game
     {
         let _ = dismiss_event_popup(game, &event_id);
@@ -670,7 +684,11 @@ pub(super) fn close_top_panel(ui_state: &mut GameUiState) -> bool {
         return true;
     }
     if ui_state.city_list_open {
-        ui_state.city_list_open = false;
+        if ui_state.rear_development_draft.take().is_none()
+            && ui_state.reinforcement_view.take().is_none()
+        {
+            ui_state.city_list_open = false;
+        }
         return true;
     }
     if ui_state.save_panel_open {
@@ -685,6 +703,17 @@ pub(super) fn close_top_panel(ui_state: &mut GameUiState) -> bool {
 }
 
 fn dispatch_shortcut_action(action: ShortcutAction, ui_state: &mut GameUiState) {
+    if (ui_state.briefing_open
+        || ui_state.campaign_result_open
+        || ui_state.turn_summary_open
+        || ui_state.pending_orders_open
+        || ui_state.city_list_planning_open()
+        || ui_state.end_month_confirm_open
+        || ui_state.report_archive.is_some())
+        && action != ShortcutAction::ClosePanel
+    {
+        return;
+    }
     match action {
         ShortcutAction::ClosePanel => {
             close_top_panel(ui_state);
@@ -727,7 +756,8 @@ fn dispatch_shortcut_action(action: ShortcutAction, ui_state: &mut GameUiState) 
         }
         ShortcutAction::ToggleEvents => {
             if ui_state.screen == Screen::InGame {
-                ui_state.events_open = !ui_state.events_open;
+                let t = Translator::new(ui_state.applied_settings.general.ui_language);
+                toggle_event_center(ui_state, &t);
             }
         }
         ShortcutAction::ToggleReports => {
@@ -758,13 +788,13 @@ fn dispatch_shortcut_action(action: ShortcutAction, ui_state: &mut GameUiState) 
             }
         }
         ShortcutAction::ToggleMapBoundaries => {
-            if ui_state.screen == Screen::InGame && ui_state.map_boundaries.is_some() {
+            if ui_state.screen == Screen::InGame {
                 ui_state.map_boundaries_enabled = !ui_state.map_boundaries_enabled;
             }
         }
         ShortcutAction::EndMonth => {
-            if ui_state.screen == Screen::InGame && !ui_state.turn_summary_open {
-                finish_current_turn(ui_state);
+            if ui_state.screen == Screen::InGame {
+                request_end_month(ui_state);
             }
         }
         ShortcutAction::ClearCommands => {
@@ -1199,7 +1229,12 @@ const SUPPORTED_KEYS: &[SupportedKey] = &[
 
 #[cfg(test)]
 mod tests {
+    use super::input::ShortcutModifiers;
     use super::*;
+
+    fn key_press(key: KeyCode, modifiers: ShortcutModifiers) -> ShortcutPress {
+        ShortcutPress { key, modifiers }
+    }
 
     #[test]
     fn default_bindings_have_no_conflicts() {
@@ -1209,26 +1244,31 @@ mod tests {
     #[test]
     fn modifier_matching_is_exact() {
         let settings = ShortcutSettings::default();
-        let mut input = ButtonInput::default();
-        input.press(KeyCode::KeyS);
+        let input = [key_press(KeyCode::KeyS, ShortcutModifiers::default())];
 
         assert_eq!(settings.action_for_input(&input), None);
 
-        let mut input = ButtonInput::default();
-        input.press(KeyCode::ControlLeft);
-        input.clear();
-        input.press(KeyCode::KeyS);
+        let input = [key_press(
+            KeyCode::KeyS,
+            ShortcutModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        )];
 
         assert_eq!(
             settings.action_for_input(&input),
             Some(ShortcutAction::ToggleSavePanel)
         );
 
-        let mut input = ButtonInput::default();
-        input.press(KeyCode::ControlLeft);
-        input.press(KeyCode::ShiftLeft);
-        input.clear();
-        input.press(KeyCode::KeyS);
+        let input = [key_press(
+            KeyCode::KeyS,
+            ShortcutModifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            },
+        )];
 
         assert_eq!(settings.action_for_input(&input), None);
     }
@@ -1236,10 +1276,59 @@ mod tests {
     #[test]
     fn unbound_actions_do_not_trigger() {
         let settings = ShortcutSettings::default();
-        let mut input = ButtonInput::default();
-        input.press(KeyCode::KeyM);
+        let input = [key_press(KeyCode::KeyM, ShortcutModifiers::default())];
 
         assert_eq!(settings.action_for_input(&input), None);
+    }
+
+    #[test]
+    fn shortcut_capture_keeps_press_modifiers_without_dispatching_the_action() {
+        let mut state = GameUiState {
+            screen: Screen::InGame,
+            settings_open: true,
+            shortcut_capture_action: Some(ShortcutAction::ToggleSavePanel),
+            ..GameUiState::default()
+        };
+        let input = [key_press(
+            KeyCode::KeyS,
+            ShortcutModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        )];
+        handle_shortcut_input(&egui::Context::default(), &input, &mut state);
+        assert_eq!(
+            state.pending_settings.shortcuts.toggle_save_panel,
+            ShortcutBinding::new("KeyS").with_ctrl()
+        );
+        assert!(state.shortcut_capture_action.is_none());
+        assert!(!state.save_panel_open);
+        assert!(state.settings_open);
+    }
+
+    #[test]
+    fn text_edit_focus_blocks_global_shortcuts() {
+        let context = egui::Context::default();
+        let mut text = String::new();
+        let _ = context.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.text_edit_singleline(&mut text).request_focus();
+            });
+        });
+        assert!(context.wants_keyboard_input());
+        let mut state = GameUiState {
+            screen: Screen::InGame,
+            ..GameUiState::default()
+        };
+        let input = [key_press(
+            KeyCode::KeyS,
+            ShortcutModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        )];
+        handle_shortcut_input(&context, &input, &mut state);
+        assert!(!state.save_panel_open);
     }
 
     #[test]
@@ -1306,6 +1395,57 @@ mod tests {
     }
 
     #[test]
+    fn close_top_panel_closes_guide_before_month_summary() {
+        let mut ui_state = GameUiState {
+            screen: Screen::InGame,
+            briefing_open: true,
+            turn_summary_open: true,
+            turn_summary_report_index: Some(0),
+            officer_detail_id: Some("cao_cao".to_string()),
+            ..GameUiState::default()
+        };
+
+        assert!(close_top_panel(&mut ui_state));
+        assert!(!ui_state.briefing_open);
+        assert_eq!(ui_state.officer_detail_id.as_deref(), Some("cao_cao"));
+        assert!(ui_state.turn_summary_open);
+        assert_eq!(ui_state.turn_summary_report_index, Some(0));
+    }
+
+    #[test]
+    fn guide_blocks_background_panel_and_turn_shortcuts() {
+        let mut ui_state = GameUiState {
+            screen: Screen::InGame,
+            briefing_open: true,
+            selected_city_id: Some("xuchang".to_string()),
+            message: "unchanged".to_string(),
+            ..GameUiState::default()
+        };
+
+        for action in [
+            ShortcutAction::OpenCouncilHall,
+            ShortcutAction::ToggleCityList,
+            ShortcutAction::ToggleOfficerBrowser,
+            ShortcutAction::ToggleSavePanel,
+            ShortcutAction::ToggleSettings,
+            ShortcutAction::EndMonth,
+            ShortcutAction::ClearCommands,
+            ShortcutAction::ReturnMainMenu,
+        ] {
+            dispatch_shortcut_action(action, &mut ui_state);
+        }
+
+        assert!(ui_state.briefing_open);
+        assert!(!ui_state.city_drawer_open);
+        assert!(!ui_state.city_list_open);
+        assert!(!ui_state.officer_browser_open);
+        assert!(!ui_state.save_panel_open);
+        assert!(!ui_state.settings_open);
+        assert!(!ui_state.return_main_menu_confirm_open);
+        assert_eq!(ui_state.message, "unchanged");
+    }
+
+    #[test]
     fn end_month_shortcut_is_ignored_while_turn_summary_is_open() {
         let mut ui_state = GameUiState {
             screen: Screen::InGame,
@@ -1318,5 +1458,32 @@ mod tests {
 
         assert!(ui_state.turn_summary_open);
         assert_eq!(ui_state.message, "unchanged");
+    }
+
+    #[test]
+    fn campaign_result_blocks_shortcuts_and_closes_before_background_panels() {
+        let mut ui_state = GameUiState {
+            screen: Screen::InGame,
+            campaign_result_open: true,
+            city_list_open: true,
+            ..GameUiState::default()
+        };
+
+        for action in [
+            ShortcutAction::ToggleCityList,
+            ShortcutAction::ToggleSavePanel,
+            ShortcutAction::ReturnMainMenu,
+            ShortcutAction::EndMonth,
+        ] {
+            dispatch_shortcut_action(action, &mut ui_state);
+        }
+        assert!(ui_state.campaign_result_open);
+        assert!(ui_state.city_list_open);
+        assert!(!ui_state.save_panel_open);
+        assert!(!ui_state.return_main_menu_confirm_open);
+
+        dispatch_shortcut_action(ShortcutAction::ClosePanel, &mut ui_state);
+        assert!(!ui_state.campaign_result_open);
+        assert!(ui_state.city_list_open);
     }
 }

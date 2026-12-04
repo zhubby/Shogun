@@ -8,7 +8,7 @@ use super::model::{
     deterministic_percent_seed,
 };
 use super::officer::{
-    Officer, OfficerGender, OfficerRelationshipKind, OfficerStats, OfficerStatus,
+    Officer, OfficerGender, OfficerProfile, OfficerRelationshipKind, OfficerStats, OfficerStatus,
 };
 use std::collections::BTreeSet;
 
@@ -114,18 +114,6 @@ pub enum PersonnelError {
     OfficerNotFound(String),
     #[error("{0}")]
     Invalid(String),
-}
-
-pub fn normalize_personnel_state(state: &mut GameState) {
-    for officer in state.officers.values_mut() {
-        if officer.birth_year == 0 {
-            officer.birth_year = officer
-                .profile
-                .as_ref()
-                .and_then(|profile| profile.birth_year)
-                .unwrap_or(state.year - 30);
-        }
-    }
 }
 
 pub fn marry_officers(
@@ -331,10 +319,10 @@ pub fn apply_annual_lifecycle_with_config(
     if state.month != 1 || state.last_lifecycle_year == Some(state.year) {
         return;
     }
-    normalize_personnel_state(state);
     mature_minors(state, report);
     apply_lifecycle_deaths(state, report, config);
     apply_births(state, report, generator, config);
+    recommend_local_talent(state, report);
     state.last_lifecycle_year = Some(state.year);
 }
 
@@ -344,24 +332,13 @@ pub fn mark_officer_dead(
     report: &mut TurnReport,
     reason: &str,
 ) -> Result<(), PersonnelError> {
-    if !state.officers.contains_key(officer_id) {
-        return Err(PersonnelError::OfficerNotFound(officer_id.to_string()));
+    let officer = officer_for_personnel(state, officer_id)?;
+    if officer.status == OfficerStatus::Dead {
+        return Ok(());
     }
-    let ruler_faction_id = state
-        .factions
-        .values()
-        .find(|faction| faction.ruler_id == officer_id)
-        .map(|faction| faction.id.clone());
-    if let Some(faction_id) = ruler_faction_id {
-        let candidates = succession_candidate_ids(state, &faction_id, Some(officer_id));
-        if candidates.is_empty() {
-            return Err(PersonnelError::Invalid(
-                "没有可用继承人，主君死亡事件被跳过".to_string(),
-            ));
-        }
-        apply_ruler_succession(state, &faction_id, officer_id, &candidates, report);
-    }
+    prepare_officer_succession(state, officer_id, OfficerDepartureKind::Death, report)?;
     apply_officer_death_state(state, officer_id);
+    super::commands::release_officer_tasks(state, officer_id, report);
     let officer_name = officer_name(state, officer_id);
     report.warning(format!("{officer_name} 去世"));
     record_lifecycle_event(
@@ -376,6 +353,56 @@ pub fn mark_officer_dead(
             .map(|officer| officer.faction_id.clone()),
         Some(officer_id.to_string()),
     );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OfficerDepartureKind {
+    Death,
+    Unavailable,
+}
+
+impl OfficerDepartureKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Death => "去世",
+            Self::Unavailable => "离场",
+        }
+    }
+}
+
+pub(super) fn prepare_officer_succession(
+    state: &mut GameState,
+    officer_id: &str,
+    departure: OfficerDepartureKind,
+    report: &mut TurnReport,
+) -> Result<(), PersonnelError> {
+    let officer_faction_id = officer_for_personnel(state, officer_id)?.faction_id.clone();
+    let ruler_faction_id = state
+        .factions
+        .values()
+        .find(|faction| {
+            faction.id == officer_faction_id
+                && faction.ruler_id == officer_id
+                && state.faction_alive(&faction.id)
+        })
+        .map(|faction| faction.id.clone());
+    if let Some(faction_id) = ruler_faction_id {
+        let candidates = succession_candidate_ids(state, &faction_id, Some(officer_id));
+        if candidates.is_empty() {
+            return Err(PersonnelError::Invalid(
+                "没有可用继承人，主君暂不能离场".to_string(),
+            ));
+        }
+        apply_ruler_succession(
+            state,
+            &faction_id,
+            officer_id,
+            &candidates,
+            departure,
+            report,
+        );
+    }
     Ok(())
 }
 
@@ -458,14 +485,12 @@ fn mature_officer_assignment(
 }
 
 fn apply_lifecycle_deaths(state: &mut GameState, report: &mut TurnReport, config: LifecycleConfig) {
-    let moving_officers = moving_officer_ids(state);
     let ids = state
         .officers
         .values()
         .filter(|officer| {
-            officer.is_active()
+            matches!(officer.status, OfficerStatus::Active | OfficerStatus::Wild)
                 && officer.is_adult_at(state.year)
-                && !moving_officers.contains(officer.id.as_str())
         })
         .map(|officer| officer.id.clone())
         .collect::<Vec<_>>();
@@ -505,8 +530,9 @@ fn apply_births(
         let Some(mother) = state.officers.get(&marriage.wife_id).cloned() else {
             continue;
         };
-        if father.faction_id != state.player_faction_id
-            || mother.faction_id != state.player_faction_id
+        if father.faction_id != mother.faction_id
+            || father.faction_id == WILD_FACTION_ID
+            || !state.faction_alive(&father.faction_id)
             || !father.is_active()
             || !mother.is_active()
         {
@@ -542,6 +568,8 @@ fn apply_births(
             city_id: father.city_id.clone().or_else(|| mother.city_id.clone()),
             office_id: None,
             stats: generated.stats,
+            study_bonus: Default::default(),
+            equipment: None,
             loyalty: 100,
             birth_year: state.year,
             gender: generated.gender,
@@ -574,6 +602,191 @@ fn apply_births(
             Some(father.faction_id),
             Some(child_id),
         );
+    }
+}
+
+fn recommend_local_talent(state: &mut GameState, report: &mut TurnReport) {
+    let faction_ids: Vec<_> = state.factions.keys().cloned().collect();
+    for faction_id in faction_ids {
+        let mut cities: Vec<_> = state
+            .cities
+            .values()
+            .filter(|city| city.faction_id == faction_id)
+            .map(|city| city.id.clone())
+            .collect();
+        if cities.is_empty() {
+            continue;
+        }
+        let active = state
+            .officers
+            .values()
+            .filter(|officer| officer.faction_id == faction_id && officer.is_active())
+            .count();
+        let wild = state
+            .officers
+            .values()
+            .filter(|officer| {
+                officer.status == OfficerStatus::Wild
+                    && officer.is_adult_at(state.year)
+                    && officer
+                        .city_id
+                        .as_ref()
+                        .is_some_and(|id| cities.contains(id))
+            })
+            .count();
+        let deficit = (cities.len() * 2).saturating_sub(active + wild);
+        let budget = deficit.min(cities.len().div_ceil(5).min(8));
+        if budget == 0 {
+            continue;
+        }
+        cities.sort_by_key(|id| {
+            (
+                state
+                    .officers
+                    .values()
+                    .filter(|officer| {
+                        officer.is_active()
+                            && officer.faction_id == faction_id
+                            && officer.city_id.as_ref() == Some(id)
+                    })
+                    .count(),
+                id.clone(),
+            )
+        });
+        let mut added = 0;
+        for city_id in cities {
+            if added >= budget {
+                break;
+            }
+            if state.cities[&city_id].population < 10_000
+                || state.officers.values().any(|officer| {
+                    officer.status == OfficerStatus::Wild
+                        && officer.is_adult_at(state.year)
+                        && officer.city_id.as_ref() == Some(&city_id)
+                })
+            {
+                continue;
+            }
+            state.next_generated_officer_sequence += 1;
+            let mut sequence = state.next_generated_officer_sequence;
+            let id = loop {
+                let id = format!("local_talent_{}_{sequence}", state.year);
+                if !state.officers.contains_key(&id) {
+                    break id;
+                }
+                sequence += 1;
+            };
+            state.next_generated_officer_sequence = sequence;
+            let city_name = state.cities[&city_id].name.clone();
+            let officer = local_talent(state, &id, &city_id, &city_name);
+            let name = officer.name.clone();
+            state.officers.insert(id.clone(), officer);
+            report.info(format!(
+                "{city_name} 举荐地方人才 {name}（虚构），可派遣武将登用"
+            ));
+            record_lifecycle_event(
+                state,
+                GameEventSeverity::Info,
+                "地方举荐",
+                format!("{city_name} 举荐 {name}"),
+                format!(
+                    "{city_name} 因人才不足举荐 {name}，现为在野身份，须通过登用任务延揽。此人为本局生成的虚构角色。"
+                ),
+                Some(faction_id.clone()),
+                Some(id),
+            );
+            added += 1;
+        }
+    }
+}
+
+fn local_talent(state: &GameState, id: &str, city_id: &str, city_name: &str) -> Officer {
+    let surnames = [
+        "陈", "陆", "许", "顾", "邵", "杜", "沈", "陶", "程", "韩", "方", "黎",
+    ];
+    let given_first = [
+        "文", "景", "伯", "仲", "子", "怀", "明", "季", "元", "思", "彦", "令",
+    ];
+    let given_last = [
+        "远", "安", "宁", "平", "达", "义", "信", "和", "修", "昭", "良", "诚",
+    ];
+    let surname = surnames[deterministic_index(state, state.year, id, "surname", surnames.len())];
+    let first =
+        given_first[deterministic_index(state, state.year, id, "given-first", given_first.len())];
+    let last =
+        given_last[deterministic_index(state, state.year, id, "given-last", given_last.len())];
+    let name = format!("{surname}{first}{last}");
+    let gender = if deterministic_percent(state, state.year, id, "gender") < 50 {
+        OfficerGender::Male
+    } else {
+        OfficerGender::Female
+    };
+    let stat = |salt: &str| 45 + deterministic_percent(state, state.year, id, salt) as u8 % 21;
+    let mut stats = OfficerStats {
+        leadership: stat("leadership"),
+        strength: stat("strength"),
+        intelligence: stat("intelligence"),
+        politics: stat("politics"),
+        charm: stat("charm"),
+    };
+    let (role, background) = match deterministic_index(state, state.year, id, "role", 3) {
+        0 => {
+            stats.leadership = 70 + stat("command") % 15;
+            stats.strength = 65 + stat("martial") % 15;
+            (
+                "乡勇统领",
+                "曾率乡勇护送粮道，熟悉行军与守御。愿在明主麾下整训军伍、保境安民。",
+            )
+        }
+        1 => {
+            stats.politics = 70 + stat("civil") % 15;
+            stats.charm = 65 + stat("persuasion") % 15;
+            (
+                "郡县书佐",
+                "出身郡县吏舍，长于清点户籍与疏通民情。愿协助恢复农桑、筹措粮饷。",
+            )
+        }
+        _ => {
+            stats.intelligence = 70 + stat("strategy") % 15;
+            stats.leadership = 65 + stat("planning") % 15;
+            (
+                "游学谋士",
+                "游学各地，见过兵灾与流离，擅长勘察地势和筹划军需。愿以所学辅佐一方。",
+            )
+        }
+    };
+    let birth_year = state.year - 22 - i32::from(stat("age") % 14);
+    let profile = OfficerProfile {
+        id: id.to_string(),
+        name: name.clone(),
+        courtesy_name: None,
+        native_place: Some(city_name.to_string()),
+        birth_year: Some(birth_year),
+        death_year: None,
+        birth_year_estimated: false,
+        death_year_estimated: false,
+        gender: gender.clone(),
+        stats,
+        tags: vec![],
+        confidence: super::city::SourceConfidence::Low,
+        biography: format!("{name}，{city_name}{role}。{background}"),
+        relationships: vec![],
+        notes: "本局地方举荐生成的虚构角色，不代表史实。".to_string(),
+    };
+    Officer {
+        id: id.to_string(),
+        name,
+        faction_id: WILD_FACTION_ID.to_string(),
+        city_id: Some(city_id.to_string()),
+        office_id: None,
+        stats,
+        loyalty: 60,
+        study_bonus: Default::default(),
+        equipment: None,
+        birth_year,
+        gender,
+        status: OfficerStatus::Wild,
+        profile: Some(profile),
     }
 }
 
@@ -776,22 +989,12 @@ fn mortality_chance(officer: &Officer, year: i32, config: LifecycleConfig) -> u3
         .min(config.max_death_chance_percent)
 }
 
-fn moving_officer_ids(state: &GameState) -> BTreeSet<&str> {
-    let mut ids = BTreeSet::new();
-    for movement in &state.army_movements {
-        ids.insert(movement.commander_id.as_str());
-        for officer_id in &movement.officer_ids {
-            ids.insert(officer_id.as_str());
-        }
-    }
-    ids
-}
-
 fn apply_ruler_succession(
     state: &mut GameState,
     faction_id: &str,
     dead_ruler_id: &str,
     candidates: &[OfficerId],
+    departure: OfficerDepartureKind,
     report: &mut TurnReport,
 ) {
     let default_id = state
@@ -806,9 +1009,19 @@ fn apply_ruler_succession(
     }
     let dead_name = officer_name(state, dead_ruler_id);
     let successor_name = officer_name(state, &default_id);
-    report.warning(format!("{dead_name} 去世，{successor_name} 暂代继承"));
+    let departure_label = departure.label();
+    report.warning(format!(
+        "{dead_name} {departure_label}，{successor_name} 暂代继承"
+    ));
     if faction_id == state.player_faction_id {
-        record_succession_event(state, faction_id, dead_ruler_id, candidates, &default_id);
+        record_succession_event(
+            state,
+            faction_id,
+            dead_ruler_id,
+            candidates,
+            &default_id,
+            departure,
+        );
     }
 }
 
@@ -818,6 +1031,7 @@ fn record_succession_event(
     dead_ruler_id: &str,
     candidates: &[OfficerId],
     default_id: &str,
+    departure: OfficerDepartureKind,
 ) {
     let dead_name = officer_name(state, dead_ruler_id);
     let default_name = officer_name(state, default_id);
@@ -827,7 +1041,9 @@ fn record_succession_event(
         .filter(|officer| officer.status == OfficerStatus::Minor)
         .map(|officer| format!("{}（{}岁）", officer.name, officer.age_at(state.year)))
         .collect::<Vec<_>>();
-    let mut detail = format!("{dead_name} 去世，{default_name} 暂代主君。请选择正式继承人。");
+    let departure_label = departure.label();
+    let mut detail =
+        format!("{dead_name} {departure_label}，{default_name} 暂代主君。请选择正式继承人。");
     if !minor_children.is_empty() {
         detail.push_str(&format!(" 未成年子嗣：{}。", minor_children.join("、")));
     }
@@ -837,6 +1053,10 @@ fn record_succession_event(
         .map(|officer| EventChoice {
             id: officer.id.clone(),
             label: officer.name.clone(),
+            outcome_text: format!(
+                "{}接过印绶，正式承继本势力。各城仍须依照本月军令与资源状况处理政务。",
+                officer.name
+            ),
             description: format!(
                 "{}岁，忠诚 {}，统{} 武{} 智{} 政{} 魅{}",
                 officer.age_at(state.year),
@@ -861,7 +1081,7 @@ fn record_succession_event(
             severity: GameEventSeverity::Critical,
             scope: GameEventScope::Player,
             title: "主君继承".to_string(),
-            summary: format!("{dead_name} 去世，需指定继承人"),
+            summary: format!("{dead_name} {departure_label}，需指定继承人"),
             detail,
             city_id: None,
             faction_id: Some(faction_id.to_string()),

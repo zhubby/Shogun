@@ -14,6 +14,9 @@
 - [命令系统](./domain/command-system.md)
 - [城池与设施](./domain/cities.md)
 - [武将与官职](./domain/officers.md)
+- [府库物资](./domain/items.md)
+- [事件与地方见闻](./domain/events.md)
+- [调任与运输](./domain/logistics.md)
 - [科技树](./domain/technology.md)
 - [外交系统](./domain/diplomacy.md)
 - [战斗与行军](./domain/combat.md)
@@ -30,7 +33,8 @@
 - [Bevy 集成](./core/bevy-integration.md)
 - [屏幕流程](./core/screen-flow.md)
 - [HUD 与面板](./core/hud-panels.md)
-- [国际化](./core/i18n.md)
+- [剧本与开局指引](./core/campaign-guide.md)
+- [中文文本](./core/i18n.md)
 - [设置与音频](./core/settings-audio.md)
 
 # AI 系统
@@ -42,4 +46,5 @@
 
 - [开发环境](./build/dev-setup.md)
 - [测试策略](./build/testing.md)
+- [可玩流程验证](./build/playability.md)
 - [跨平台打包](./build/packaging.md)

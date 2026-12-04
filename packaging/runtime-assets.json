@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "required_files": [
+    "icons/banner_logo.png",
+    "icons/icon.png",
+    "Illustrations/main_menu_0.png",
+    "Illustrations/main_menu_1.png",
+    "Illustrations/main_menu_2.png",
+    "Illustrations/main_menu_3.png",
+    "Illustrations/main_menu_4.png",
+    "Illustrations/main_menu_5.png",
+    "Illustrations/main_menu_cloud_pattern.png",
+    "fonts/LXGWWenKai-Regular.ttf",
+    "fonts/OFL.txt",
+    "audio/bgm.mp3",
+    "data/map_boundaries.json"
+  ],
+  "optional_files": [
+    "Illustrations/strategic-landscape.png",
+    "ui/runtime/icons.png",
+    "ui/runtime/panel.png",
+    "ui/runtime/button.png",
+    "ui/runtime/header.png",
+    "ui/README.md",
+    "ui/ART_DIRECTION.md",
+    "ui/manifest.json",
+    "data/README.md",
+    "fonts/README.md",
+    "maps/terrain/national-runtime.png",
+    "maps/city-icons/city-levels.png",
+    "maps/city-icons/manifest.json",
+    "maps/README.md",
+    "maps/ART_DIRECTION.md",
+    "maps/asset-manifest.json",
+    "portraits/README.md",
+    "portraits/ART_DIRECTION.md",
+    "portraits/roster-manifest.json"
+  ],
+  "image_directories": [
+    "portraits/officers"
+  ]
+}

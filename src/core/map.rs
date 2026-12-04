@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::actions::open_city;
 use super::i18n::{Translator, args};
+use super::map_terrain::city_icon_uv;
 use super::state::GameUiState;
-use super::style::{draw_strategy_map_background, war_border, war_gold, war_text};
+use super::style::{draw_strategy_map_background, war_gold, war_text};
 use super::{MAP_MAX_ZOOM, MAP_MIN_ZOOM};
 
 pub(super) fn map_panel(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Translator) {
@@ -17,19 +18,18 @@ pub(super) fn map_panel(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Trans
     }
     let desired = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
-    let response = response.on_hover_cursor(egui::CursorIcon::Grab);
+    let mut response = response.on_hover_cursor(egui::CursorIcon::Grab);
     let painter = ui.painter_at(rect);
-    draw_strategy_map_background(&painter, rect);
+    if ui_state.map_terrain_texture.is_some() {
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(27, 43, 47));
+    } else {
+        draw_strategy_map_background(&painter, rect);
+    }
 
     let Some(bounds) = ui_state.game.as_ref().and_then(map_bounds) else {
         return;
     };
-    let year = ui_state
-        .game
-        .as_ref()
-        .map(|game| game.year)
-        .unwrap_or_default();
-    let boundary_map_bounds = cached_boundary_map_bounds(ui_state, year);
+    let boundary_map_bounds = cached_boundary_map_bounds(ui_state);
     let mut limits = map_pan_limits_for_state(ui_state, bounds, rect, boundary_map_bounds);
     clamp_map_pan(ui_state, limits);
 
@@ -56,14 +56,42 @@ pub(super) fn map_panel(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Trans
         return;
     };
 
-    if ui_state.map_boundaries_enabled
-        && let Some(catalog) = &ui_state.map_boundaries
-    {
-        let view = MapBoundaryView::from_ui_state(ui_state);
-        let (cells, province_segments, _) = ui_state
-            .map_boundary_view_cache
-            .boundaries_for_year(catalog, game.year);
-        draw_map_boundaries(&painter, game, cells, province_segments, bounds, rect, view);
+    draw_map_terrain(&painter, bounds, rect, ui_state);
+
+    let transform = MapTransform::from_ui_state(ui_state);
+    let territories = ui_state
+        .map_boundaries_enabled
+        .then_some(&ui_state.map_boundary_view_cache.territories);
+    let pick = |pointer| {
+        city_at_position(game, bounds, rect, pointer, ui_state).or_else(|| {
+            territories?
+                .cell_at(screen_to_map(pointer, bounds, rect, transform))
+                .map(|cell| cell.city_id.clone())
+        })
+    };
+    let hovered_city = (!response.dragged())
+        .then(|| response.hover_pos().and_then(pick))
+        .flatten();
+    let picked_city = (response.clicked() || response.secondary_clicked())
+        .then(|| response.interact_pointer_pos().and_then(pick))
+        .flatten();
+    let selected_city = picked_city.as_ref().or(ui_state.selected_city_id.as_ref());
+    if let Some(territories) = territories {
+        draw_city_territories(
+            &painter,
+            game,
+            territories,
+            bounds,
+            rect,
+            TerritoryView {
+                transform,
+                hovered: hovered_city.as_deref(),
+                selected: selected_city.map(String::as_str),
+            },
+        );
+    }
+    if hovered_city.is_some() {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
 
     for road in &game.roads {
@@ -75,29 +103,34 @@ pub(super) fn map_panel(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Trans
         };
         let a = map_to_screen(from.position, bounds, rect, ui_state);
         let b = map_to_screen(to.position, bounds, rect, ui_state);
-        let selected = ui_state
-            .selected_city_id
-            .as_deref()
+        let selected = selected_city
+            .map(String::as_str)
             .is_some_and(|city_id| road.from.as_str() == city_id || road.to.as_str() == city_id);
         draw_map_road(&painter, game, road, a, b, selected, t);
     }
 
     draw_expedition_movements(&painter, game, bounds, rect, ui_state, t);
 
-    for city in game.cities.values() {
+    // Draw the active markers last so their labels stay readable in dense areas.
+    let is_active =
+        |city: &City| selected_city == Some(&city.id) || hovered_city.as_ref() == Some(&city.id);
+    for city in game
+        .cities
+        .values()
+        .filter(|city| !is_active(city))
+        .chain(game.cities.values().filter(|city| is_active(city)))
+    {
         let pos = map_to_screen(city.position, bounds, rect, ui_state);
-        let faction = &game.factions[&city.faction_id];
-        let color = faction_color(faction);
-        let selected = ui_state.selected_city_id.as_deref() == Some(city.id.as_str());
-        let player_owned = city.faction_id == game.player_faction_id;
+        let color = city_faction_color(game, city);
         draw_city_marker(
             &painter,
             pos,
             city,
             CityMarkerStyle {
                 color,
-                selected,
-                player_owned,
+                selected: selected_city == Some(&city.id),
+                hovered: hovered_city.as_ref() == Some(&city.id),
+                texture: ui_state.map_city_texture,
                 map_zoom: ui_state.map_zoom,
             },
             t,
@@ -106,18 +139,23 @@ pub(super) fn map_panel(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Trans
 
     draw_siege_overlays(&painter, game, bounds, rect, ui_state, t);
 
-    let picked_city = response
-        .interact_pointer_pos()
-        .and_then(|pointer_pos| city_at_position(game, bounds, rect, pointer_pos, ui_state));
-
-    if response.clicked()
-        && let Some(city_id) = picked_city.clone()
-    {
-        ui_state.selected_city_id = Some(city_id);
+    if let Some(city) = hovered_city.as_ref().and_then(|id| game.cities.get(id)) {
+        let faction_name = game
+            .factions
+            .get(&city.faction_id)
+            .map(|faction| faction.name.as_str())
+            .unwrap_or_default();
+        response = response.on_hover_text_at_pointer(t.text_args(
+            "map-city-territory-tooltip",
+            &args([
+                ("city", city.name.clone()),
+                ("faction", faction_name.to_owned()),
+                ("level", city.level.to_string()),
+                ("troops", compact_troops(city.troops.total(), t)),
+            ]),
+        ));
     }
-    if response.secondary_clicked()
-        && let Some(city_id) = picked_city.clone()
-    {
+    if let Some(city_id) = picked_city.clone() {
         ui_state.selected_city_id = Some(city_id);
     }
 
@@ -134,18 +172,61 @@ pub(super) fn map_panel(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Trans
     });
 }
 
-fn cached_boundary_map_bounds(ui_state: &mut GameUiState, year: i32) -> Option<MapBounds> {
+fn draw_map_terrain(
+    painter: &egui::Painter,
+    bounds: MapBounds,
+    rect: egui::Rect,
+    ui_state: &GameUiState,
+) {
+    let Some(texture_id) = ui_state.map_terrain_texture else {
+        return;
+    };
+
+    painter.image(
+        texture_id,
+        map_terrain_screen_rect(bounds, rect, MapTransform::from_ui_state(ui_state)),
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+}
+
+fn map_terrain_screen_rect(
+    bounds: MapBounds,
+    rect: egui::Rect,
+    transform: MapTransform,
+) -> egui::Rect {
+    // The atlas is north-up in game coordinates. Project its world corners using
+    // the same city bounds, padding, zoom and pan rather than fitting the panel.
+    let north_west = map_to_screen_with_transform(
+        MapPosition {
+            x: -1200.0,
+            y: 600.0,
+        },
+        bounds,
+        rect,
+        transform,
+    );
+    let south_east = map_to_screen_with_transform(
+        MapPosition {
+            x: 600.0,
+            y: -1200.0,
+        },
+        bounds,
+        rect,
+        transform,
+    );
+    egui::Rect::from_min_max(north_west, south_east)
+}
+
+fn cached_boundary_map_bounds(ui_state: &mut GameUiState) -> Option<MapBounds> {
     if !ui_state.map_boundaries_enabled {
         return None;
     }
 
-    let (map_boundaries, map_boundary_view_cache) = (
-        &ui_state.map_boundaries,
-        &mut ui_state.map_boundary_view_cache,
-    );
-    let catalog = map_boundaries.as_ref()?;
-    let (_, _, boundary_map_bounds) = map_boundary_view_cache.boundaries_for_year(catalog, year);
-    boundary_map_bounds
+    let game = ui_state.game.as_ref()?;
+    let cache = &mut ui_state.map_boundary_view_cache;
+    cache.update(game, ui_state.map_boundaries.as_ref());
+    cache.bounds
 }
 
 fn draw_expedition_movements(
@@ -179,7 +260,14 @@ fn draw_expedition_movements(
             progress,
             index,
             faction_color(faction),
-            compact_troops(movement.troops.total(), t),
+            if movement.kind == ArmyMovementKind::Retreat {
+                t.text_args(
+                    "map-retreat-troops",
+                    &args([("troops", compact_troops(movement.troops.total(), t))]),
+                )
+            } else {
+                compact_troops(movement.troops.total(), t)
+            },
         );
     }
 }
@@ -225,7 +313,7 @@ fn draw_expedition_marker(
         egui::Color32::from_rgba_unmultiplied(20, 17, 13, 238),
     );
     painter.circle_filled(marker_pos, 12.2, fill);
-    painter.circle_stroke(marker_pos, 16.0, egui::Stroke::new(1.7, ring));
+    painter.circle_stroke(marker_pos, 16.0, egui::Stroke::new(1.7_f32, ring));
 
     painter.text(
         icon_pos,
@@ -249,7 +337,7 @@ fn draw_expedition_marker(
         label_rect,
         4.0,
         label_fill,
-        egui::Stroke::new(1.0, ring.gamma_multiply(0.9)),
+        egui::Stroke::new(1.0_f32, ring.gamma_multiply(0.9)),
         egui::StrokeKind::Outside,
     );
     painter.text(
@@ -363,7 +451,12 @@ fn siege_ring_radius(marker_scale: f32) -> f32 {
 fn active_expedition_movements(game: &GameState) -> impl Iterator<Item = &ArmyMovement> {
     game.army_movements
         .iter()
-        .filter(|movement| movement.kind == ArmyMovementKind::Expedition)
+        .filter(|movement| {
+            matches!(
+                movement.kind,
+                ArmyMovementKind::Expedition | ArmyMovementKind::Retreat
+            )
+        })
         .filter(|movement| movement.siege_started_turn.is_none())
 }
 
@@ -393,7 +486,11 @@ fn siege_summaries(game: &GameState) -> Vec<SiegeSummary> {
 }
 
 fn expedition_movement_line_progress(movement: &ArmyMovement, current_turn: u32) -> Option<f32> {
-    if movement.kind != ArmyMovementKind::Expedition || movement.siege_started_turn.is_some() {
+    if !matches!(
+        movement.kind,
+        ArmyMovementKind::Expedition | ArmyMovementKind::Retreat
+    ) || movement.siege_started_turn.is_some()
+    {
         return None;
     }
 
@@ -438,8 +535,8 @@ fn draw_map_road(
         return;
     }
 
-    let shadow_width = if selected { 10.0 } else { 7.0 };
-    let road_width = if selected { 4.2 } else { 3.0 };
+    let shadow_width = if selected { 10.0 } else { 7.0_f32 };
+    let road_width = if selected { 4.2 } else { 3.0_f32 };
     let road_color = if selected {
         egui::Color32::from_rgba_unmultiplied(216, 177, 95, 225)
     } else {
@@ -489,7 +586,7 @@ fn draw_road_distance_label(
         4.0,
         egui::Color32::from_rgba_unmultiplied(18, 16, 12, 224),
         egui::Stroke::new(
-            1.0,
+            1.0_f32,
             egui::Color32::from_rgba_unmultiplied(216, 177, 95, 190),
         ),
         egui::StrokeKind::Outside,
@@ -503,554 +600,262 @@ fn draw_road_distance_label(
     );
 }
 
-pub(super) fn draw_map_boundaries(
+struct TerritoryView<'a> {
+    transform: MapTransform,
+    hovered: Option<&'a str>,
+    selected: Option<&'a str>,
+}
+
+fn draw_city_territories(
     painter: &egui::Painter,
     game: &GameState,
-    cells: &[TerritoryCell],
-    province_segments: &[(MapPosition, MapPosition)],
+    territories: &CityTerritoryMap,
     bounds: MapBounds,
     rect: egui::Rect,
-    view: MapBoundaryView,
+    view: TerritoryView<'_>,
 ) {
-    if cells.is_empty() {
-        return;
-    }
-
-    let cell_views: Vec<_> = cells
-        .iter()
-        .map(|cell| {
-            let selected = selected_city_in_cell_id(cell, game, view.selected_city_id());
-            TerritoryCellScreenView {
-                points: territory_cell_screen_points(cell, bounds, rect, view.transform),
-                fill: territory_cell_fill_color(cell, game, selected),
-                selected,
-            }
-        })
-        .collect();
-
-    for cell_view in &cell_views {
-        paint_boundary_polygon(
-            painter,
-            &cell_view.points,
-            cell_view.fill,
-            egui::Stroke::NONE,
-        );
-    }
-
-    for cell_view in &cell_views {
-        let (stroke, dash, gap) = if cell_view.selected {
-            (
-                egui::Stroke::new(
-                    2.0,
-                    egui::Color32::from_rgba_unmultiplied(174, 221, 210, 230),
-                ),
-                8.0,
-                4.0,
-            )
-        } else {
-            (
-                egui::Stroke::new(
-                    0.9,
-                    egui::Color32::from_rgba_unmultiplied(112, 136, 124, 98),
-                ),
-                6.0,
-                8.0,
-            )
+    let project = |point| map_to_screen_with_transform(point, bounds, rect, view.transform);
+    let mut mesh = egui::Mesh::default();
+    let mut emphasis = Vec::new();
+    for cell in &territories.cells {
+        let Some(city) = game.cities.get(&cell.city_id) else {
+            continue;
         };
-        draw_dashed_closed_polyline(painter, &cell_view.points, stroke, dash, gap);
+        let points: Vec<_> = cell.points.iter().copied().map(project).collect();
+        let selected = view.selected == Some(city.id.as_str());
+        let hovered = view.hovered == Some(city.id.as_str());
+        let color = city_faction_color(game, city);
+        let alpha = if selected || hovered { 151 } else { 94 };
+        let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+        let first = mesh.vertices.len() as u32;
+        for &point in &points {
+            mesh.colored_vertex(point, fill);
+        }
+        for &[a, b, c] in &cell.triangles {
+            mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
+        }
+        if selected || hovered {
+            emphasis.push((points, selected, hovered));
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+
+    for edge in &territories.edges {
+        let Some(city) = game.cities.get(&edge.city_id) else {
+            continue;
+        };
+        let outer = edge.neighbor_city_id.is_none();
+        let frontier = edge
+            .neighbor_city_id
+            .as_ref()
+            .and_then(|id| game.cities.get(id))
+            .is_some_and(|other| other.faction_id != city.faction_id);
+        let width: f32 = if frontier {
+            2.05
+        } else if outer {
+            1.5
+        } else {
+            1.05
+        };
+        let points: Vec<_> = edge.points.iter().copied().map(project).collect();
+        let outline = egui::Color32::from_rgba_unmultiplied(24, 25, 22, 180);
+        let trim =
+            egui::Color32::from_rgba_unmultiplied(234, 211, 156, if frontier { 196 } else { 93 });
+        painter.add(egui::Shape::line(
+            points.clone(),
+            egui::Stroke::new(width + 0.8, outline),
+        ));
+        painter.add(egui::Shape::line(points, egui::Stroke::new(width, trim)));
     }
 
-    for &(start, end) in province_segments {
-        let start = map_to_screen_with_transform(start, bounds, rect, view.transform);
-        let end = map_to_screen_with_transform(end, bounds, rect, view.transform);
-        draw_dashed_segment(
-            painter,
-            start,
-            end,
-            egui::Stroke::new(3.5, egui::Color32::from_rgba_unmultiplied(6, 14, 15, 150)),
-            15.0,
-            7.0,
-        );
-        draw_dashed_segment(
-            painter,
-            start,
-            end,
-            egui::Stroke::new(
-                1.8,
-                egui::Color32::from_rgba_unmultiplied(116, 171, 170, 190),
-            ),
-            15.0,
-            7.0,
-        );
+    for (points, selected, hovered) in emphasis {
+        let glow = if hovered {
+            egui::Color32::from_rgb(255, 241, 193)
+        } else {
+            war_gold()
+        };
+        painter.add(egui::Shape::closed_line(
+            points.clone(),
+            egui::Stroke::new(5.0_f32, glow.gamma_multiply(0.27)),
+        ));
+        painter.add(egui::Shape::closed_line(
+            points,
+            egui::Stroke::new(if selected { 2.4_f32 } else { 1.9 }, glow),
+        ));
     }
-}
-
-struct TerritoryCellScreenView {
-    points: Vec<egui::Pos2>,
-    fill: egui::Color32,
-    selected: bool,
-}
-
-pub(super) fn territory_cell_screen_points(
-    cell: &TerritoryCell,
-    bounds: MapBounds,
-    rect: egui::Rect,
-    transform: MapTransform,
-) -> Vec<egui::Pos2> {
-    cell.points
-        .iter()
-        .map(|point| map_to_screen_with_transform(*point, bounds, rect, transform))
-        .collect()
-}
-
-pub(super) fn paint_boundary_polygon(
-    painter: &egui::Painter,
-    points: &[egui::Pos2],
-    fill: egui::Color32,
-    stroke: egui::Stroke,
-) {
-    if points.len() < 3 {
-        return;
-    }
-    if points_screen_bounds(points).is_some_and(|bounds| !bounds.intersects(painter.clip_rect())) {
-        return;
-    }
-    painter.add(egui::Shape::Path(egui::epaint::PathShape {
-        points: points.to_vec(),
-        closed: true,
-        fill,
-        stroke: stroke.into(),
-    }));
-}
-
-pub(super) fn draw_dashed_closed_polyline(
-    painter: &egui::Painter,
-    points: &[egui::Pos2],
-    stroke: egui::Stroke,
-    dash: f32,
-    gap: f32,
-) {
-    if points.len() < 2 {
-        return;
-    }
-
-    let cycle = dash + gap;
-    if cycle <= f32::EPSILON {
-        return;
-    }
-    if points_screen_bounds(points).is_some_and(|bounds| !bounds.intersects(painter.clip_rect())) {
-        return;
-    }
-
-    for index in 0..points.len() {
-        draw_dashed_segment(
-            painter,
-            points[index],
-            points[(index + 1) % points.len()],
-            stroke,
-            dash,
-            gap,
-        );
-    }
-}
-
-pub(super) fn draw_dashed_segment(
-    painter: &egui::Painter,
-    start: egui::Pos2,
-    end: egui::Pos2,
-    stroke: egui::Stroke,
-    dash: f32,
-    gap: f32,
-) {
-    let cycle = dash + gap;
-    if cycle <= f32::EPSILON {
-        return;
-    }
-
-    let delta = end - start;
-    let length = delta.length();
-    if length <= f32::EPSILON {
-        return;
-    }
-    let bounds = egui::Rect::from_two_pos(start, end).expand(stroke.width);
-    if !bounds.intersects(painter.clip_rect()) {
-        return;
-    }
-
-    let direction = delta / length;
-    let mut offset = 0.0;
-    while offset < length {
-        let dash_end = (offset + dash).min(length);
-        painter.line_segment(
-            [start + direction * offset, start + direction * dash_end],
-            stroke,
-        );
-        offset += cycle;
-    }
-}
-
-pub(super) fn points_screen_bounds(points: &[egui::Pos2]) -> Option<egui::Rect> {
-    let first = points.first().copied()?;
-    let mut bounds = egui::Rect::from_min_max(first, first);
-    for point in &points[1..] {
-        bounds.min.x = bounds.min.x.min(point.x);
-        bounds.min.y = bounds.min.y.min(point.y);
-        bounds.max.x = bounds.max.x.max(point.x);
-        bounds.max.y = bounds.max.y.max(point.y);
-    }
-    Some(bounds)
 }
 
 #[derive(Default)]
 pub(super) struct MapBoundaryViewCache {
     year: Option<i32>,
-    cells: Vec<TerritoryCell>,
-    province_segments: Vec<(MapPosition, MapPosition)>,
-    boundary_map_bounds: Option<MapBounds>,
+    city_positions: Vec<(CityId, MapPosition)>,
+    territories: CityTerritoryMap,
+    bounds: Option<MapBounds>,
 }
 
 impl MapBoundaryViewCache {
-    pub(super) fn boundaries_for_year(
-        &mut self,
-        catalog: &MapBoundaryCatalog,
-        year: i32,
-    ) -> (
-        &[TerritoryCell],
-        &[(MapPosition, MapPosition)],
-        Option<MapBounds>,
-    ) {
-        if self.year != Some(year) {
-            self.cells = catalog.territory_cells_for_year(year);
-            self.province_segments = province_border_segments(&self.cells);
-            self.boundary_map_bounds = map_bounds_for_positions(
-                catalog
-                    .boundaries_for_year(year)
-                    .flat_map(|boundary| boundary.points.iter().copied()),
-            );
-            self.year = Some(year);
+    fn update(&mut self, game: &GameState, catalog: Option<&MapBoundaryCatalog>) {
+        if self.year == Some(game.year)
+            && self.city_positions.len() == game.cities.len()
+            && self.city_positions.iter().zip(&game.cities).all(
+                |((id, position), (current_id, city))| {
+                    id == current_id && *position == city.position
+                },
+            )
+        {
+            return;
         }
-
-        (
-            &self.cells,
-            &self.province_segments,
-            self.boundary_map_bounds,
-        )
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct TerritoryEdgeKey {
-    start_x: i64,
-    start_y: i64,
-    end_x: i64,
-    end_y: i64,
-}
-
-pub(super) struct TerritoryEdge {
-    start: MapPosition,
-    end: MapPosition,
-    parent_id: Option<String>,
-}
-
-pub(super) fn province_border_segments(cells: &[TerritoryCell]) -> Vec<(MapPosition, MapPosition)> {
-    let mut edges: BTreeMap<TerritoryEdgeKey, Vec<TerritoryEdge>> = BTreeMap::new();
-    for cell in cells {
-        for index in 0..cell.points.len() {
-            let start = cell.points[index];
-            let end = cell.points[(index + 1) % cell.points.len()];
-            edges
-                .entry(territory_edge_key(start, end))
-                .or_default()
-                .push(TerritoryEdge {
-                    start,
-                    end,
-                    parent_id: cell.parent_id.clone(),
-                });
-        }
-    }
-
-    edges
-        .into_values()
-        .filter_map(|edge_group| {
-            let first = edge_group.first()?;
-            let crosses_parent = edge_group
+        self.city_positions = game
+            .cities
+            .iter()
+            .map(|(id, city)| (id.clone(), city.position))
+            .collect();
+        self.territories = CityTerritoryMap::build(&game.cities, catalog, game.year);
+        self.bounds = map_bounds_for_positions(
+            self.territories
+                .cells
                 .iter()
-                .any(|edge| edge.parent_id != first.parent_id);
-            (edge_group.len() == 1 || crosses_parent).then_some((first.start, first.end))
-        })
-        .collect()
-}
-
-pub(super) fn territory_edge_key(start: MapPosition, end: MapPosition) -> TerritoryEdgeKey {
-    let start = quantized_map_position(start);
-    let end = quantized_map_position(end);
-    let (start, end) = if start <= end {
-        (start, end)
-    } else {
-        (end, start)
-    };
-    TerritoryEdgeKey {
-        start_x: start.0,
-        start_y: start.1,
-        end_x: end.0,
-        end_y: end.1,
+                .flat_map(|cell| cell.points.iter().copied()),
+        );
+        self.year = Some(game.year);
     }
 }
 
-pub(super) fn quantized_map_position(position: MapPosition) -> (i64, i64) {
-    (
-        (position.x * 1_000.0).round() as i64,
-        (position.y * 1_000.0).round() as i64,
-    )
+fn city_faction_color(game: &GameState, city: &City) -> egui::Color32 {
+    game.factions
+        .get(&city.faction_id)
+        .map_or(egui::Color32::from_rgb(145, 136, 115), faction_color)
 }
 
-pub(super) fn territory_cell_fill_color(
-    cell: &TerritoryCell,
-    game: &GameState,
-    selected: bool,
-) -> egui::Color32 {
-    let alpha = if selected { 44 } else { 18 };
-
-    dominant_cell_faction(cell, game)
-        .map(faction_color)
-        .map(|color| egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha))
-        .unwrap_or_else(|| egui::Color32::from_rgba_unmultiplied(92, 96, 67, alpha))
-}
-
-pub(super) fn dominant_cell_faction<'a>(
-    cell: &TerritoryCell,
-    game: &'a GameState,
-) -> Option<&'a Faction> {
-    let mut counts: BTreeMap<&str, (usize, u32)> = BTreeMap::new();
-    for city in game
-        .cities
-        .values()
-        .filter(|city| city_matches_cell(cell, city))
-    {
-        let entry = counts.entry(city.faction_id.as_str()).or_insert((0, 0));
-        entry.0 += 1;
-        entry.1 = entry.1.saturating_add(city.troops.total());
-    }
-    let faction_id = counts
-        .iter()
-        .max_by_key(|(_, (city_count, troops))| (*city_count, *troops))
-        .map(|(faction_id, _)| *faction_id)?;
-    game.factions.get(faction_id)
-}
-
-pub(super) fn selected_city_in_cell_id(
-    cell: &TerritoryCell,
-    game: &GameState,
-    selected_city_id: Option<&str>,
-) -> bool {
-    let Some(selected_city_id) = selected_city_id else {
-        return false;
-    };
-    game.cities
-        .get(selected_city_id)
-        .is_some_and(|city| city_matches_cell(cell, city))
-}
-
-pub(super) fn city_matches_cell(cell: &TerritoryCell, city: &City) -> bool {
-    if !cell.city_ids.is_empty() {
-        return cell.city_ids.iter().any(|city_id| city_id == &city.id);
-    }
-
-    let Some(profile) = &city.profile else {
-        return false;
-    };
-    profile.commandery == cell.name
-}
-
-pub(super) struct CityMarkerStyle {
+struct CityMarkerStyle {
     color: egui::Color32,
     selected: bool,
-    player_owned: bool,
+    hovered: bool,
+    texture: Option<egui::TextureId>,
     map_zoom: f32,
 }
 
-pub(super) fn draw_city_marker(
+struct CityMarkerLayout {
+    scale: f32,
+    plaque: egui::Rect,
+    icon: egui::Rect,
+    name: egui::Rect,
+    troops: egui::Rect,
+}
+
+impl CityMarkerLayout {
+    fn new(position: egui::Pos2, city: &City, zoom: f32) -> Self {
+        let scale = zoom.sqrt().clamp(0.85, 1.35);
+        let marker_scale = scale * city_marker_rank_scale(city);
+        let center = position - egui::vec2(0.0, 5.0 * scale);
+        let plaque = egui::Rect::from_center_size(center, egui::vec2(44.0, 34.0) * marker_scale);
+        let icon = egui::Rect::from_center_size(
+            center - egui::vec2(0.0, 2.7 * marker_scale),
+            egui::Vec2::splat(38.0 * marker_scale),
+        );
+        let label_center = egui::pos2(position.x, plaque.bottom() + 8.5 * scale);
+        let label_width = (city.name.chars().count() as f32 * 13.0 + 10.0).max(39.0);
+        let name =
+            egui::Rect::from_center_size(label_center, egui::vec2(label_width, 17.0) * scale);
+        let troops = egui::Rect::from_center_size(
+            label_center + egui::vec2(0.0, 17.0 * scale),
+            egui::vec2(46.0, 15.0) * scale,
+        );
+        Self {
+            scale,
+            plaque,
+            icon,
+            name,
+            troops,
+        }
+    }
+}
+
+fn draw_city_marker(
     painter: &egui::Painter,
     pos: egui::Pos2,
     city: &City,
     style: CityMarkerStyle,
     t: &Translator,
 ) {
-    let CityMarkerStyle {
-        color,
-        selected,
-        player_owned,
-        map_zoom,
-    } = style;
-    let scale = map_zoom.sqrt().clamp(0.85, 1.35);
-    let marker_scale = scale * city_marker_rank_scale(city);
-    let marker_center = pos + egui::vec2(0.0, -5.0 * scale);
-    let faction_fill = draw_city_marker_icon(
-        painter,
-        marker_center,
-        marker_scale,
-        scale,
-        color,
-        selected,
-        player_owned,
-    );
-
-    let base = egui::Rect::from_center_size(
-        pos + egui::vec2(0.0, 25.0 * scale),
-        egui::vec2(48.0 * scale, 18.0 * scale),
-    );
-    painter.rect(
-        base,
-        4.0,
-        egui::Color32::from_rgba_unmultiplied(20, 18, 14, 222),
-        egui::Stroke::new(1.0, faction_fill),
-        egui::StrokeKind::Outside,
-    );
-    painter.text(
-        base.center(),
-        egui::Align2::CENTER_CENTER,
-        compact_troops(city.troops.total(), t),
-        egui::FontId::proportional(12.0 * scale),
-        war_text(),
-    );
-
-    let label_center = pos + egui::vec2(0.0, 54.0 * scale);
-    let label_width = (city.name.chars().count() as f32 * 17.0 + 28.0).max(68.0);
-    let label_rect =
-        egui::Rect::from_center_size(label_center, egui::vec2(label_width, 25.0 * scale));
-    painter.rect(
-        label_rect,
-        4.0,
-        egui::Color32::from_rgba_unmultiplied(17, 16, 13, if selected { 238 } else { 204 }),
-        egui::Stroke::new(
-            if selected { 1.5 } else { 1.0 },
-            if selected { war_gold() } else { war_border() },
-        ),
-        egui::StrokeKind::Outside,
-    );
-    painter.text(
-        label_center,
-        egui::Align2::CENTER_CENTER,
-        &city.name,
-        egui::FontId::proportional(15.0 * scale),
-        if selected { war_gold() } else { war_text() },
-    );
-}
-
-pub(super) fn draw_city_marker_icon(
-    painter: &egui::Painter,
-    marker_center: egui::Pos2,
-    marker_scale: f32,
-    shadow_scale: f32,
-    color: egui::Color32,
-    selected: bool,
-    player_owned: bool,
-) -> egui::Color32 {
-    let radius = 20.0 * marker_scale;
-    let faction_fill = if player_owned {
-        color
+    let layout = CityMarkerLayout::new(pos, city, style.map_zoom);
+    if !layout
+        .plaque
+        .union(layout.troops)
+        .union(layout.name)
+        .intersects(painter.clip_rect())
+    {
+        return;
+    }
+    let scale = layout.scale;
+    let active = style.selected || style.hovered;
+    let edge = if style.selected {
+        war_gold()
+    } else if style.hovered {
+        egui::Color32::from_rgb(255, 241, 193)
     } else {
-        color.gamma_multiply(0.74)
+        style.color
     };
-    let shadow = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120);
-    let ring = if selected { war_gold() } else { faction_fill };
-
-    painter.circle_filled(
-        marker_center + egui::vec2(2.5 * shadow_scale, 3.5 * shadow_scale),
-        radius + 5.0 * marker_scale,
-        shadow,
-    );
-    painter.circle_filled(
-        marker_center,
-        city_marker_icon_outer_radius(marker_scale),
-        egui::Color32::from_rgba_unmultiplied(20, 17, 13, 238),
-    );
-    painter.circle_stroke(
-        marker_center,
-        radius + 3.0 * marker_scale,
-        egui::Stroke::new(if selected { 3.0 } else { 1.8 } * marker_scale, ring),
-    );
-    painter.circle_filled(marker_center, radius, faction_fill.gamma_multiply(0.62));
-    painter.circle_filled(
-        marker_center,
-        radius - 5.0 * marker_scale,
-        egui::Color32::from_rgba_unmultiplied(36, 31, 23, 226),
-    );
-
-    let wall_fill = egui::Color32::from_rgb(106, 88, 58);
-    let wall_light = egui::Color32::from_rgb(171, 139, 83);
-    let wall_dark = egui::Color32::from_rgb(48, 38, 25);
-    let wall = egui::Rect::from_center_size(
-        marker_center + egui::vec2(0.0, 4.0 * marker_scale),
-        egui::vec2(32.0 * marker_scale, 16.0 * marker_scale),
+    let plaque = layout.plaque;
+    painter.rect_filled(
+        plaque.translate(egui::vec2(1.2, 2.2)),
+        6.0,
+        egui::Color32::from_black_alpha(140),
     );
     painter.rect(
-        wall.translate(egui::vec2(1.8 * shadow_scale, 2.0 * shadow_scale)),
-        2.0 * marker_scale,
-        shadow,
-        egui::Stroke::NONE,
-        egui::StrokeKind::Outside,
+        plaque,
+        6.0,
+        egui::Color32::from_rgba_unmultiplied(19, 26, 25, 239),
+        egui::Stroke::new(if active { 1.8_f32 } else { 1.15 }, edge),
+        egui::StrokeKind::Inside,
     );
-    painter.rect(
-        wall,
-        2.0 * marker_scale,
-        wall_fill,
-        egui::Stroke::new(1.2 * marker_scale, wall_dark),
-        egui::StrokeKind::Outside,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(wall.left(), wall.top() + 5.0 * marker_scale),
-            egui::pos2(wall.right(), wall.top() + 5.0 * marker_scale),
-        ],
-        egui::Stroke::new(1.0 * marker_scale, wall_light),
-    );
-
-    let merlon_width = 5.5 * marker_scale;
-    let merlon_gap = 2.0 * marker_scale;
-    let merlon_height = 5.8 * marker_scale;
-    let total_merlon_width = 4.0 * merlon_width + 3.0 * merlon_gap;
-    let mut merlon_left = marker_center.x - total_merlon_width * 0.5;
-    for _ in 0..4 {
-        let merlon = egui::Rect::from_min_size(
-            egui::pos2(merlon_left, wall.top() - merlon_height + 1.0 * marker_scale),
-            egui::vec2(merlon_width, merlon_height),
+    if let Some(texture) = style.texture {
+        painter.image(
+            texture,
+            layout.icon,
+            city_icon_uv(city.level),
+            egui::Color32::WHITE,
         );
-        painter.rect(
-            merlon,
-            1.0 * marker_scale,
-            wall_light,
-            egui::Stroke::new(0.8 * marker_scale, wall_dark),
-            egui::StrokeKind::Outside,
+    } else {
+        painter.text(
+            plaque.center(),
+            egui::Align2::CENTER_CENTER,
+            egui_phosphor::regular::CASTLE_TURRET,
+            egui::FontId::proportional(plaque.height() * 0.73),
+            war_gold(),
         );
-        merlon_left += merlon_width + merlon_gap;
     }
 
-    let gate = egui::Rect::from_center_size(
-        egui::pos2(marker_center.x, wall.bottom() - 4.4 * marker_scale),
-        egui::vec2(8.5 * marker_scale, 10.2 * marker_scale),
+    // Keep city names directly below their marker, and reserve a second row
+    // for garrison numbers when focused or zoomed in.
+    painter.rect_filled(
+        layout.name,
+        3.0,
+        egui::Color32::from_rgba_unmultiplied(16, 22, 22, 220),
     );
-    painter.rect(
-        gate,
-        2.0 * marker_scale,
-        egui::Color32::from_rgb(42, 31, 21),
-        egui::Stroke::new(0.9 * marker_scale, egui::Color32::from_rgb(133, 105, 62)),
-        egui::StrokeKind::Outside,
+    painter.text(
+        layout.name.center(),
+        egui::Align2::CENTER_CENTER,
+        &city.name,
+        egui::FontId::proportional(12.5 * scale),
+        if active { war_gold() } else { war_text() },
     );
-
-    let crest = egui::Rect::from_center_size(
-        marker_center + egui::vec2(0.0, -10.5 * marker_scale),
-        egui::vec2(14.0 * marker_scale, 4.0 * marker_scale),
-    );
-    painter.rect(
-        crest,
-        1.0 * marker_scale,
-        faction_fill,
-        egui::Stroke::new(0.8 * marker_scale, wall_dark),
-        egui::StrokeKind::Outside,
-    );
-
-    faction_fill
+    if active || style.map_zoom >= 1.55 {
+        let troops = compact_troops(city.troops.total(), t);
+        let rect = layout.troops;
+        painter.rect_filled(
+            rect,
+            3.0,
+            egui::Color32::from_rgba_unmultiplied(16, 22, 22, 223),
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            troops,
+            egui::FontId::proportional(11.0 * scale),
+            war_text(),
+        );
+    }
 }
 
 pub(super) fn city_marker_rank_scale(city: &City) -> f32 {
@@ -1094,25 +899,6 @@ impl MapTransform {
             zoom: ui_state.map_zoom,
             pan: ui_state.map_pan,
         }
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct MapBoundaryView {
-    transform: MapTransform,
-    selected_city_id: Option<CityId>,
-}
-
-impl MapBoundaryView {
-    fn from_ui_state(ui_state: &GameUiState) -> Self {
-        Self {
-            transform: MapTransform::from_ui_state(ui_state),
-            selected_city_id: ui_state.selected_city_id.clone(),
-        }
-    }
-
-    fn selected_city_id(&self) -> Option<&str> {
-        self.selected_city_id.as_deref()
     }
 }
 
@@ -1170,6 +956,22 @@ pub(super) fn map_to_screen_with_transform(
         rect.bottom() - padding - y * (rect.height() - padding * 2.0).max(1.0),
     );
     rect.center() + (base - rect.center()) * transform.zoom + transform.pan
+}
+
+fn screen_to_map(
+    pointer: egui::Pos2,
+    bounds: MapBounds,
+    rect: egui::Rect,
+    transform: MapTransform,
+) -> MapPosition {
+    let base = rect.center() + (pointer - rect.center() - transform.pan) / transform.zoom;
+    let padding = map_padding(rect);
+    let x = (base.x - rect.left() - padding) / (rect.width() - padding * 2.0).max(1.0);
+    let y = (rect.bottom() - padding - base.y) / (rect.height() - padding * 2.0).max(1.0);
+    MapPosition {
+        x: bounds.min_x + x * (bounds.max_x - bounds.min_x).max(1.0),
+        y: bounds.min_y + y * (bounds.max_y - bounds.min_y).max(1.0),
+    }
 }
 
 pub(super) fn map_content_screen_bounds(
@@ -1259,15 +1061,12 @@ pub(super) fn city_marker_screen_bounds(
     city: &City,
     zoom: f32,
 ) -> egui::Rect {
-    let scale = zoom.sqrt().clamp(0.85, 1.35);
-    let marker_scale = scale * city_marker_rank_scale(city);
-    let radius = 25.0 * marker_scale;
-    let label_half_width = (city.name.chars().count() as f32 * 8.5 + 14.0).max(34.0);
-    let half_width = radius.max(label_half_width);
-    egui::Rect::from_min_max(
-        position + egui::vec2(-half_width, -32.0 * marker_scale),
-        position + egui::vec2(half_width, 67.0 * scale),
-    )
+    let layout = CityMarkerLayout::new(position, city, zoom);
+    layout
+        .plaque
+        .union(layout.icon)
+        .union(layout.name)
+        .union(layout.troops)
 }
 
 pub(super) fn city_at_position(
@@ -1281,15 +1080,12 @@ pub(super) fn city_at_position(
         .values()
         .filter_map(|city| {
             let pos = map_to_screen(city.position, bounds, rect, ui_state);
-            let distance = pos.distance(pointer_pos);
-            (distance <= city_pick_radius(ui_state)).then_some((distance, city.id.clone()))
+            let layout = CityMarkerLayout::new(pos, city, ui_state.map_zoom);
+            (layout.plaque.contains(pointer_pos) || layout.name.contains(pointer_pos))
+                .then_some((layout.plaque.center().distance_sq(pointer_pos), &city.id))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, city_id)| city_id)
-}
-
-pub(super) fn city_pick_radius(ui_state: &GameUiState) -> f32 {
-    (24.0 * ui_state.map_zoom.sqrt()).clamp(22.0, 38.0)
+        .map(|(_, city_id)| city_id.clone())
 }
 
 pub(super) fn zoom_map(
@@ -1410,6 +1206,52 @@ mod tests {
     }
 
     #[test]
+    fn terrain_pixels_follow_city_projection_at_all_zoom_levels() {
+        let bounds = MapBounds {
+            min_x: -1030.0,
+            max_x: 445.0,
+            min_y: -1040.0,
+            max_y: 455.0,
+        };
+        let city_positions = [
+            MapPosition {
+                x: -410.0,
+                y: -95.0,
+            },
+            MapPosition {
+                x: -505.0,
+                y: -520.0,
+            },
+            MapPosition {
+                x: 310.0,
+                y: -435.0,
+            },
+            MapPosition {
+                x: 105.0,
+                y: -1040.0,
+            },
+        ];
+
+        for zoom in [MAP_MIN_ZOOM, 1.0, MAP_MAX_ZOOM] {
+            let transform = MapTransform {
+                zoom,
+                pan: egui::vec2(137.0, -83.0),
+            };
+            let terrain_rect = map_terrain_screen_rect(bounds, map_rect(), transform);
+            for city in city_positions {
+                let uv = egui::vec2((city.x + 1200.0) / 1800.0, (600.0 - city.y) / 1800.0);
+                let terrain_position = terrain_rect.min + terrain_rect.size() * uv;
+                let city_position =
+                    map_to_screen_with_transform(city, bounds, map_rect(), transform);
+                assert!(terrain_position.distance(city_position) < 0.001);
+                let picked_position = screen_to_map(city_position, bounds, map_rect(), transform);
+                assert_close(picked_position.x, city.x);
+                assert_close(picked_position.y, city.y);
+            }
+        }
+    }
+
+    #[test]
     fn pan_limits_allow_dragging_at_default_zoom() {
         let rect = map_rect();
         let padding = map_padding(rect);
@@ -1481,6 +1323,15 @@ mod tests {
     }
 
     #[test]
+    fn retreating_army_has_a_visible_return_path_and_does_not_besiege_its_destination() {
+        let movement = test_movement(ArmyMovementKind::Retreat, 10, 12, None);
+        assert!(expedition_movement_line_progress(&movement, 11).is_some());
+        let game = test_game_with_movements(vec![movement]);
+        assert_eq!(active_expedition_movements(&game).count(), 1);
+        assert!(siege_summaries(&game).is_empty());
+    }
+
+    #[test]
     fn two_month_expedition_first_visible_point_uses_first_third() {
         let movement = test_movement(ArmyMovementKind::Expedition, 10, 12, None);
 
@@ -1547,22 +1398,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn explicit_cell_city_ids_do_not_match_other_cities_in_same_commandery() {
-        let cell = test_cell("颍川郡", &["yingchuan"]);
-        let xuchang = test_city("xuchang", "颍川郡");
-
-        assert!(!city_matches_cell(&cell, &xuchang));
-    }
-
-    #[test]
-    fn cells_without_city_ids_fall_back_to_commandery_name() {
-        let cell = test_cell("颍川郡", &[]);
-        let xuchang = test_city("xuchang", "颍川郡");
-
-        assert!(city_matches_cell(&cell, &xuchang));
-    }
-
     fn test_game_with_movements(army_movements: Vec<ArmyMovement>) -> GameState {
         let mut factions = BTreeMap::new();
         factions.insert(
@@ -1599,15 +1434,17 @@ mod tests {
             scenario_id: "test".to_string(),
             scenario_name: "test".to_string(),
             scenario_era_name: String::new(),
+            scenario_briefing: ScenarioBriefing::default(),
             year: 200,
             month: 1,
             turn: 12,
             player_faction_id: "liu_bei".to_string(),
             factions,
             cities,
+            city_items: BTreeMap::new(),
+            city_equipment: BTreeMap::new(),
             officers: BTreeMap::new(),
             officer_tag_definitions: Vec::new(),
-            officer_tag_aliases: BTreeMap::new(),
             roads: vec![Road {
                 from: "source".to_string(),
                 to: "target".to_string(),
@@ -1641,6 +1478,9 @@ mod tests {
     ) -> ArmyMovement {
         ArmyMovement {
             kind,
+            cargo: ResourceBundle::default(),
+            stock: Default::default(),
+            stock_delivery_waiting: false,
             issuer_faction_id: "liu_bei".to_string(),
             source_city_id: "source".to_string(),
             target_city_id: "target".to_string(),
@@ -1655,21 +1495,6 @@ mod tests {
             distance_li: 500,
             departure_turn,
             arrival_turn,
-        }
-    }
-
-    fn test_cell(name: &str, city_ids: &[&str]) -> TerritoryCell {
-        TerritoryCell {
-            boundary_id: format!("boundary_{name}"),
-            name: name.to_string(),
-            parent_id: Some("province_yuzhou".to_string()),
-            city_ids: city_ids.iter().map(|city_id| city_id.to_string()).collect(),
-            seed: MapPosition { x: 0.0, y: 0.0 },
-            points: vec![
-                MapPosition { x: 0.0, y: 0.0 },
-                MapPosition { x: 1.0, y: 0.0 },
-                MapPosition { x: 0.0, y: 1.0 },
-            ],
         }
     }
 

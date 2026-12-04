@@ -5,7 +5,7 @@ use super::super::city_intel::city_summary_intel_with_title_action;
 use super::super::i18n::Translator;
 use super::super::map::{reset_map_view, zoom_map};
 use super::super::state::GameUiState;
-use super::super::style::{square_icon_button, war_gold, war_panel_frame, war_text_muted};
+use super::super::style::{square_icon_button, war_gold, war_panel_frame};
 use super::super::{HUD_MARGIN, HUD_TOP_HEIGHT, HUD_TOP_OFFSET, MAP_ZOOM_STEP};
 pub(super) fn map_controls_hud(ctx: &egui::Context, ui_state: &mut GameUiState, t: &Translator) {
     egui::Area::new(egui::Id::new("hud_map_controls"))
@@ -79,12 +79,9 @@ pub(super) fn map_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Tr
     ui.horizontal(|ui| {
         ui.heading(egui::RichText::new(t.text("map-title")).color(war_gold()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled(
-                ui_state.map_boundaries.is_some(),
-                egui::Checkbox::new(
-                    &mut ui_state.map_boundaries_enabled,
-                    t.text("map-boundaries"),
-                ),
+            ui.checkbox(
+                &mut ui_state.map_boundaries_enabled,
+                t.text("map-boundaries"),
             );
         });
     });
@@ -104,7 +101,4 @@ pub(super) fn map_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Tr
             reset_map_view(ui_state);
         }
     });
-    if ui_state.map_boundaries.is_none() {
-        ui.colored_label(war_text_muted(), t.text("map-boundary-asset-missing"));
-    }
 }

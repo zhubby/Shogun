@@ -111,7 +111,7 @@ fn target_row(
     let selected = ui_state.selected_diplomacy_target.as_deref() == Some(faction.id.as_str());
     let relation = game.relation(&game.player_faction_id, &faction.id);
     let relation_score = relation.map(|relation| relation.score).unwrap_or_default();
-    let hostile = relation.is_some_and(|relation| relation.is_hostile());
+    let hostile = relation.is_some_and(|relation| relation.is_hostile(game.turn));
     let truce = relation.is_some_and(|relation| relation.has_active_truce(game.turn));
     let passage = relation
         .is_some_and(|relation| relation.has_passage_right(&game.player_faction_id, game.turn));
@@ -146,7 +146,7 @@ fn target_row(
             egui::Color32::from_rgba_unmultiplied(24, 21, 16, 96)
         };
         let stroke = egui::Stroke::new(
-            if selected { 1.6 } else { 1.0 },
+            if selected { 1.6 } else { 1.0_f32 },
             if selected { war_gold() } else { war_border() },
         );
         let painter = ui.painter().with_clip_rect(rect);
@@ -313,13 +313,24 @@ fn proposal_preview(
                 ui.colored_label(war_text_muted(), t.text("command-incomplete"));
                 return;
             };
-            let net = diplomacy_net_value(&order);
-            let acceptance = diplomacy_acceptance_score(game, &order);
             ui.label(
                 egui::RichText::new(t.text("command-preview-title"))
                     .color(war_gold())
                     .strong(),
             );
+            let status = diplomacy_submission_status(game, &order);
+            if order.kind == DiplomacyActionKind::DemandSurrender {
+                ui.colored_label(war_text_muted(), t.text("diplomacy-effect-surrender"));
+                ui.add_space(6.0);
+                match status {
+                    Ok(_) => ui.colored_label(war_success(), t.text("diplomacy-preview-accepted")),
+                    Err(error) => ui.colored_label(war_danger(), error.to_string()),
+                };
+                return;
+            }
+            let net = diplomacy_net_value(&order);
+            let acceptance = diplomacy_acceptance_score(game, &order);
+            let forecast = diplomacy_forecast(game, &order);
             ui.colored_label(
                 if net >= 0 {
                     war_success()
@@ -335,11 +346,33 @@ fn proposal_preview(
                     &args([("score", acceptance.to_string())]),
                 ),
             );
-            match diplomacy_submission_status(game, &order) {
+            match status {
                 Ok(true) => ui.colored_label(war_success(), t.text("diplomacy-preview-accepted")),
                 Ok(false) => ui.colored_label(war_warning(), t.text("diplomacy-preview-rejected")),
                 Err(error) => ui.colored_label(war_danger(), error.to_string()),
             };
+            if let Some(threshold) = forecast.threshold {
+                ui.label(t.text_args(
+                    "diplomacy-threshold",
+                    &args([("score", threshold.to_string())]),
+                ));
+                if forecast.additional_offer_value > 0 {
+                    ui.colored_label(
+                        war_warning(),
+                        t.text_args(
+                            "diplomacy-offer-shortfall",
+                            &args([("value", forecast.additional_offer_value.to_string())]),
+                        ),
+                    );
+                }
+                ui.colored_label(war_text_muted(), t.text("diplomacy-value-hint"));
+            }
+            if let Some(until) = forecast.treaty_until_turn {
+                ui.label(t.text_args(
+                    "diplomacy-treaty-preview",
+                    &args([("turn", until.to_string())]),
+                ));
+            }
             ui.add_space(6.0);
             ui.colored_label(war_text_muted(), diplomacy_effect_text(game, &order, t));
         });
@@ -358,6 +391,11 @@ fn terms_panel(
             egui_phosphor::regular::COINS,
             &t.text("diplomacy-terms"),
         );
+        if ui_state.selected_diplomacy_action == DiplomacyActionKind::DemandSurrender {
+            ui.colored_label(war_text_muted(), t.text("diplomacy-surrender-terms"));
+            submit_diplomacy_button(ui, ui_state, game, t, max_height);
+            return;
+        }
         city_selector(
             ui,
             "diplomacy_source_city",
@@ -376,9 +414,19 @@ fn terms_panel(
         let source_limit = ui_state
             .selected_diplomacy_source_city
             .as_deref()
-            .and_then(|city_id| game.cities.get(city_id))
-            .map(city_resource_bundle)
+            .and_then(|city_id| available_city_resources(game, city_id).ok())
             .unwrap_or_default();
+        ui.colored_label(
+            war_text_muted(),
+            t.text_args(
+                "resource-available-after-orders",
+                &args([
+                    ("gold", source_limit.gold.to_string()),
+                    ("food", source_limit.food.to_string()),
+                    ("materials", source_limit.materials.to_string()),
+                ]),
+            ),
+        );
         let target_limit = ui_state
             .selected_diplomacy_target
             .as_deref()
@@ -540,7 +588,7 @@ fn normalize_diplomacy_terms(ui_state: &mut GameUiState) {
         DiplomacyActionKind::ImproveRelations => {
             ui_state.diplomacy_request = ResourceBundle::default();
         }
-        DiplomacyActionKind::DeclareWar => {
+        DiplomacyActionKind::DeclareWar | DiplomacyActionKind::DemandSurrender => {
             ui_state.diplomacy_offer = ResourceBundle::default();
             ui_state.diplomacy_request = ResourceBundle::default();
         }
@@ -636,14 +684,6 @@ fn resource_drag(ui: &mut egui::Ui, icon: &str, label: &str, value: &mut i32, ma
     });
 }
 
-fn city_resource_bundle(city: &City) -> ResourceBundle {
-    ResourceBundle {
-        gold: city.gold.max(0),
-        food: city.food.max(0),
-        materials: city.materials.max(0),
-    }
-}
-
 fn faction_resource_bundle(game: &GameState, faction_id: &str) -> ResourceBundle {
     let mut bundle = ResourceBundle::default();
     for city in game
@@ -651,9 +691,9 @@ fn faction_resource_bundle(game: &GameState, faction_id: &str) -> ResourceBundle
         .values()
         .filter(|city| city.faction_id == faction_id)
     {
-        bundle.gold += city.gold.max(0);
-        bundle.food += city.food.max(0);
-        bundle.materials += city.materials.max(0);
+        bundle.gold = bundle.gold.saturating_add(city.gold.max(0));
+        bundle.food = bundle.food.saturating_add(city.food.max(0));
+        bundle.materials = bundle.materials.saturating_add(city.materials.max(0));
     }
     bundle
 }
@@ -671,6 +711,7 @@ fn diplomacy_effect_text(game: &GameState, order: &DiplomacyOrder, t: &Translato
         DiplomacyActionKind::Truce => t.text("diplomacy-effect-truce"),
         DiplomacyActionKind::RequestPeace => t.text("diplomacy-effect-peace"),
         DiplomacyActionKind::PassageRight => t.text("diplomacy-effect-passage"),
+        DiplomacyActionKind::DemandSurrender => t.text("diplomacy-effect-surrender"),
         DiplomacyActionKind::DeclareWar => {
             let target = faction_name(game, &order.target_faction_id);
             t.text_args("diplomacy-effect-war", &args([("target", target)]))
@@ -732,17 +773,11 @@ fn relation_score_color(score: i16) -> egui::Color32 {
     }
 }
 
-fn acceptance_color(kind: DiplomacyActionKind, score: i32) -> egui::Color32 {
-    let threshold = match kind {
-        DiplomacyActionKind::ImproveRelations | DiplomacyActionKind::DeclareWar => {
-            return war_success();
-        }
-        DiplomacyActionKind::ResourceExchange => 0,
-        DiplomacyActionKind::Truce => -40,
-        DiplomacyActionKind::RequestPeace => -20,
-        DiplomacyActionKind::PassageRight => 10,
-    };
-    if score >= threshold {
+fn acceptance_color(kind: DiplomacyActionKind, score: i64) -> egui::Color32 {
+    if kind
+        .acceptance_threshold()
+        .is_none_or(|threshold| score >= i64::from(threshold))
+    {
         war_success()
     } else {
         war_warning()

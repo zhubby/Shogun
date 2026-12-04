@@ -10,7 +10,6 @@ use bevy::{
     render::render_resource::TextureFormat,
 };
 use bevy_egui::egui;
-use directories::ProjectDirs;
 use std::{
     collections::BTreeMap,
     fs,
@@ -21,6 +20,7 @@ use tokio::time::sleep;
 
 use super::{
     runtime::{CoreAsyncEvents, CoreAsyncRuntime},
+    runtime_assets_dir,
     state::OfficerEditDraft,
 };
 
@@ -143,6 +143,7 @@ impl OfficerPortraitStore {
             .ok()
             .and_then(|metadata| metadata.modified().ok());
         if let Some(texture) = self.textures.get(officer_id)
+            && texture.source_path == path
             && texture.modified == modified
         {
             return Ok(Some(texture.view()));
@@ -158,6 +159,7 @@ impl OfficerPortraitStore {
 struct OfficerPortraitTexture {
     texture: egui::TextureHandle,
     image_size: egui::Vec2,
+    source_path: PathBuf,
     modified: Option<SystemTime>,
 }
 
@@ -224,6 +226,32 @@ impl OfficerPortraitDebugLogger {
 
 pub(super) fn officer_portrait_path(officer_id: &str) -> Result<PathBuf, String> {
     officer_portrait_path_in_data_dir(default_game_data_dir(), officer_id)
+}
+
+pub(super) fn resolved_officer_portrait_path(officer_id: &str) -> Result<PathBuf, String> {
+    resolved_officer_portrait_path_in_dirs(
+        default_game_data_dir(),
+        runtime_assets_dir(),
+        officer_id,
+    )
+}
+
+fn resolved_officer_portrait_path_in_dirs(
+    data_dir: impl AsRef<Path>,
+    assets_dir: impl AsRef<Path>,
+    officer_id: &str,
+) -> Result<PathBuf, String> {
+    let user_path = officer_portrait_path_in_data_dir(data_dir, officer_id)?;
+    if user_path.is_file() {
+        return Ok(user_path);
+    }
+
+    let bundled_path = officer_portrait_path_in_data_dir(assets_dir, officer_id)?;
+    if bundled_path.is_file() {
+        Ok(bundled_path)
+    } else {
+        Ok(user_path)
+    }
 }
 
 pub(super) fn officer_portrait_path_in_data_dir(
@@ -586,6 +614,7 @@ fn load_portrait_texture(
     Ok(OfficerPortraitTexture {
         texture,
         image_size,
+        source_path: path.to_path_buf(),
         modified,
     })
 }
@@ -621,7 +650,7 @@ fn rgba16_to_rgba8(bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     let mut rgba = Vec::with_capacity(bytes.len() / 2);
-    for channel in bytes.chunks_exact(2) {
+    for channel in bytes.as_chunks::<2>().0 {
         let value = u16::from_le_bytes([channel[0], channel[1]]);
         rgba.push((value / 257) as u8);
     }
@@ -629,9 +658,7 @@ fn rgba16_to_rgba8(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn default_game_data_dir() -> PathBuf {
-    ProjectDirs::from("", "", "Shogun")
-        .map(|dirs| dirs.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".shogun_data"))
+    crate::game::SqliteHistoricalCatalog::default_data_dir()
 }
 
 fn validate_officer_portrait_id(officer_id: &str) -> Result<(), String> {
@@ -711,6 +738,8 @@ mod tests {
             native_place: "涿郡涿县".to_string(),
             birth_year: "161".to_string(),
             death_year: "223".to_string(),
+            birth_year_estimated: false,
+            death_year_estimated: false,
             gender: OfficerGender::Male,
             leadership: 76,
             strength: 72,
@@ -745,6 +774,83 @@ mod tests {
         assert!(
             officer_portrait_path_in_data_dir(Path::new("/tmp/shogun-data"), "liu/bei").is_err()
         );
+    }
+
+    #[test]
+    fn portrait_resolution_prefers_user_image_over_bundled_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let assets_dir = temp.path().join("assets");
+        let user_path = officer_portrait_path_in_data_dir(&data_dir, "liu_bei").unwrap();
+        let bundled_path = officer_portrait_path_in_data_dir(&assets_dir, "liu_bei").unwrap();
+        fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(bundled_path.parent().unwrap()).unwrap();
+        fs::write(&user_path, b"user image").unwrap();
+        fs::write(&bundled_path, b"bundled image").unwrap();
+
+        assert_eq!(
+            resolved_officer_portrait_path_in_dirs(&data_dir, &assets_dir, "liu_bei").unwrap(),
+            user_path
+        );
+    }
+
+    #[test]
+    fn portrait_resolution_uses_bundled_image_without_changing_generation_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let assets_dir = temp.path().join("assets");
+        let bundled_path = officer_portrait_path_in_data_dir(&assets_dir, "liu_bei").unwrap();
+        fs::create_dir_all(bundled_path.parent().unwrap()).unwrap();
+        fs::write(&bundled_path, b"bundled image").unwrap();
+
+        assert_eq!(
+            resolved_officer_portrait_path_in_dirs(&data_dir, &assets_dir, "liu_bei").unwrap(),
+            bundled_path
+        );
+        assert_eq!(
+            officer_portrait_path_in_data_dir(&data_dir, "liu_bei").unwrap(),
+            data_dir.join("portraits/officers/liu_bei.png")
+        );
+    }
+
+    #[test]
+    fn portrait_resolution_keeps_missing_user_path_and_rejects_invalid_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let assets_dir = temp.path().join("assets");
+
+        assert_eq!(
+            resolved_officer_portrait_path_in_dirs(&data_dir, &assets_dir, "liu_bei").unwrap(),
+            data_dir.join("portraits/officers/liu_bei.png")
+        );
+        assert!(
+            resolved_officer_portrait_path_in_dirs(&data_dir, &assets_dir, "../liu_bei").is_err()
+        );
+    }
+
+    #[test]
+    fn portrait_texture_reloads_when_source_changes_with_same_modified_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_path = temp.path().join("user.png");
+        fs::write(&user_path, b"invalid PNG forces a visible reload error").unwrap();
+        let modified = fs::metadata(&user_path).unwrap().modified().ok();
+        let ctx = egui::Context::default();
+        let mut store = OfficerPortraitStore::default();
+        store.textures.insert(
+            "liu_bei".to_string(),
+            OfficerPortraitTexture {
+                texture: ctx.load_texture(
+                    "bundled_portrait",
+                    egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+                    egui::TextureOptions::LINEAR,
+                ),
+                image_size: egui::vec2(1.0, 1.0),
+                source_path: temp.path().join("bundled.png"),
+                modified,
+            },
+        );
+
+        assert!(store.texture_for(&ctx, "liu_bei", &user_path).is_err());
     }
 
     #[test]

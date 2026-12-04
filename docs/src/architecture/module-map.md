@@ -11,6 +11,7 @@
 | **technology** | `technology.rs` | 字符串 `TechnologyId`、SQLite 加载的 `TechnologyCatalog`、军事/内政双分支、研究进度、数据驱动科技加成 |
 | **ai** | `ai.rs` | `AiProvider` trait、`AiDecisionRequest/Response`、`RuleBasedAiProvider`、`MockAiProvider` |
 | **save** | `save.rs` | `SaveManager`、存档槽位、版本化序列化、`ProjectDirs` 路径 |
+| **stock** | `stock.rs` | 府库运输货物 `StockCargo`，独立保存物资及未配发器具数量 |
 | **history_db** | `history_db.rs` | `HistoricalCatalog` trait、`SqliteHistoricalCatalog`、`LifeEvent`、迁移管理、剧本构建 |
 | **ids** | `ids.rs` | 类型别名：`CityId`、`FactionId`、`OfficerId` 等 |
 | **map_boundary** | `map_boundary.rs` | `MapBoundaryCatalog` JSON 资产、州郡轮廓、`TerritoryCell` |
@@ -28,9 +29,9 @@
 | **city_panel** | `city_panel.rs` | 城池详情面板（总览/设施/武将标签页） |
 | **city_intel** | `city_intel.rs` | 城池情报摘要（用于列表和地图提示） |
 | **style** | `style.rs` | egui 主题配置、字体加载、面板样式常量 |
-| **labels** | `labels.rs` | 枚举到中文/英文显示名的映射 |
+| **labels** | `labels.rs` | 枚举到中文显示名的映射 |
 | **i18n** | `i18n.rs` | `Translator` 封装、Fluent 翻译加载 |
 | **audio** | `audio.rs` | `MainMenuAudio`、BGM 播放/停止、设备管理 |
-| **settings** | `settings.rs` | 设置应用逻辑（显示、音频、语言切换） |
+| **settings** | `settings.rs` | 设置应用逻辑（显示、音频、游戏性、快捷键和模型） |
 | **display_settings** | `display_settings.rs` | `GameSettings`、窗口分辨率/模式/刷新率 |
 | **app_icon** | `app_icon.rs` | 窗口图标设置插件 |

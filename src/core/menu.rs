@@ -10,11 +10,11 @@ use crate::build_info::menu_build_label;
 use crate::game::{
     Controller, Faction, GameState, HistoricalCatalog, HistoricalScenario, Officer, OfficerCatalog,
     OfficerGender, OfficerProfile, OfficerProfileUpdate, OfficerStats, OfficerStatus,
-    SourceConfidence, SqliteHistoricalCatalog,
+    SaveSlotEntry, SourceConfidence, SqliteHistoricalCatalog,
 };
 
 use super::HUD_MARGIN;
-use super::actions::{enter_game, refresh_saves, start_history_game};
+use super::actions::{load_automatic_save, load_manual_save, refresh_saves, start_history_game};
 use super::hud::{
     OFFICER_BROWSER_MODAL_WIDTH, OfficerBrowserTableOptions, OfficerPortraitModalContext,
     officer_browser_filters, officer_browser_table, officer_detail_modal_for_game,
@@ -25,7 +25,7 @@ use super::labels::{confidence_label, officer_gender_label};
 use super::officer_portrait_ui::{officer_portrait_status_line, paint_officer_portrait_preview};
 use super::portraits::{
     OFFICER_PORTRAIT_ASPECT_HEIGHT, OFFICER_PORTRAIT_ASPECT_WIDTH, OfficerPortraitTaskState,
-    officer_portrait_path,
+    resolved_officer_portrait_path,
 };
 use super::runtime::CoreAsyncRuntime;
 use super::settings::refresh_audio_output_devices;
@@ -37,14 +37,15 @@ use super::style::{
     modal_content_width, modal_title_bar, war_border, war_gold, war_panel_frame,
     war_sub_panel_frame, war_text, war_text_muted, war_warning,
 };
+use super::ui_art::{self, UiIcon};
 
 #[cfg(test)]
 const BANNER_LOGO_ASSET_PATH: &str = "icons/banner_logo.png";
 const BANNER_LOGO_ALPHA_THRESHOLD: u8 = 8;
 const BANNER_LOGO_BACKGROUND_ALPHA_THRESHOLD: u8 = 42;
 const BANNER_LOGO_CROP_PADDING: usize = 32;
-const BANNER_LOGO_MAX_WIDTH: f32 = 860.0;
-const BANNER_LOGO_MAX_HEIGHT: f32 = 340.0;
+const BANNER_LOGO_MAX_WIDTH: f32 = 315.0;
+const BANNER_LOGO_MAX_HEIGHT: f32 = 126.0;
 const MAIN_MENU_ILLUSTRATION_COUNT: usize = 6;
 const MAIN_MENU_DEFAULT_ILLUSTRATION_INDEX: usize = 0;
 #[cfg(test)]
@@ -60,12 +61,9 @@ const MAIN_MENU_ILLUSTRATION_ASSET_PATHS: [&str; MAIN_MENU_ILLUSTRATION_COUNT] =
 const MAIN_MENU_CLOUD_PATTERN_ASSET_PATH: &str = "Illustrations/main_menu_cloud_pattern.png";
 const MAIN_MENU_CLOUD_PATTERN_ALPHA: u8 = 38;
 const MAIN_MENU_CLOUD_PATTERN_UV_INSET: f32 = 0.08;
-const MAIN_MENU_CONTROL_MIN_WIDTH: f32 = 420.0;
-const MAIN_MENU_CONTROL_MAX_WIDTH: f32 = 620.0;
-const MAIN_MENU_ART_MIN_WIDTH: f32 = 360.0;
-const MAIN_MENU_BUTTON_WIDTH: f32 = 236.0;
-const MAIN_MENU_BUTTON_HEIGHT: f32 = 36.0;
-const MAIN_MENU_BUTTON_SPACING: f32 = 7.0;
+const MAIN_MENU_BUTTON_WIDTH: f32 = 284.0;
+const MAIN_MENU_BUTTON_HEIGHT: f32 = 42.0;
+const MAIN_MENU_BUTTON_SPACING: f32 = 8.0;
 const MAIN_MENU_BGM_BUTTON_SIZE: f32 = 36.0;
 const MAIN_MENU_BGM_BUTTON_MARGIN: f32 = 12.0;
 const NEW_GAME_CONTENT_HEIGHT: f32 = 442.0;
@@ -78,6 +76,8 @@ const OFFICER_PORTRAIT_GAP: f32 = 14.0;
 pub(super) struct MainMenuAssets {
     #[asset(path = "icons/banner_logo.png")]
     banner_logo: Handle<BevyImage>,
+    #[asset(path = "Illustrations/strategic-landscape.png")]
+    backdrop: Handle<BevyImage>,
     #[asset(path = "Illustrations/main_menu_0.png")]
     illustration_0: Handle<BevyImage>,
     #[asset(path = "Illustrations/main_menu_1.png")]
@@ -158,6 +158,7 @@ pub(super) fn main_menu(
                 &t,
                 screen,
                 game,
+                &mut ui_state.officer_history,
             ),
             None => ui_state.officer_detail_id.is_some(),
         };
@@ -195,8 +196,21 @@ pub(super) fn prepare_main_menu_assets_for_egui(
         }
     }
 
+    if ui_state.main_menu_backdrop.is_none()
+        && let Some(backdrop) = images.get(&menu_assets.backdrop)
+    {
+        ui_state.main_menu_backdrop = Some(MenuIllustration {
+            texture_id: contexts.add_image(EguiTextureHandle::Strong(menu_assets.backdrop.clone())),
+            crop_uv: egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            crop_size: egui::vec2(backdrop.width() as f32, backdrop.height() as f32),
+        });
+    }
+
     ensure_main_menu_illustration_slots(&mut ui_state);
     for index in 0..MAIN_MENU_ILLUSTRATION_COUNT {
+        if ui_state.main_menu_backdrop.is_some() {
+            break;
+        }
         if ui_state.main_menu_illustrations[index].is_some()
             || ui_state.main_menu_illustration_errors[index].is_some()
         {
@@ -233,42 +247,49 @@ fn main_menu_columns(
     ui_state: &mut GameUiState,
     t: &Translator,
 ) -> MainMenuAction {
-    let content_rect = ui.max_rect().shrink(HUD_MARGIN);
+    let screen = ui.max_rect();
+    let content_rect = screen.shrink(HUD_MARGIN);
     if content_rect.width() <= 0.0 || content_rect.height() <= 0.0 {
         return MainMenuAction::None;
     }
 
-    let left_width = main_menu_control_width(content_rect.width());
-    let left_height = (content_rect.height() * 0.78).clamp(520.0, 680.0);
-    let left_offset = (content_rect.width() * 0.105).clamp(118.0, 245.0);
-    let left_rect = egui::Rect::from_min_size(
+    let left_width = (content_rect.width() * 0.34).clamp(304.0, 410.0);
+    let left_rect = egui::Rect::from_min_max(
         egui::pos2(
-            content_rect.left() + left_offset,
-            content_rect.center().y - left_height.min(content_rect.height()).min(680.0) * 0.5,
+            content_rect.left() + (content_rect.width() * 0.062).clamp(40.0, 112.0),
+            content_rect.top() + (content_rect.height() * 0.145).clamp(68.0, 135.0),
         ),
-        egui::vec2(left_width, left_height.min(content_rect.height())),
-    );
-    let art_gap = (content_rect.width() * 0.012).clamp(14.0, 28.0);
-    let art_rect = egui::Rect::from_min_max(
-        egui::pos2(left_rect.right() - art_gap, content_rect.top() + 10.0),
-        egui::pos2(content_rect.right() - 10.0, content_rect.bottom() - 10.0),
+        egui::pos2(content_rect.left() + (content_rect.width() * 0.062).clamp(40.0, 112.0) + left_width, content_rect.bottom() - 72.0),
     );
 
-    draw_main_menu_illustration(ui, ui_state, content_rect, art_rect);
+    if let Some(backdrop) = &ui_state.main_menu_backdrop {
+        let aspect = screen.width() / screen.height();
+        let image_aspect = backdrop.crop_size.x / backdrop.crop_size.y;
+        let uv_size = egui::vec2((aspect / image_aspect).min(1.0), (image_aspect / aspect).min(1.0));
+        let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size);
+        ui.painter().image(backdrop.texture_id, screen, uv, egui::Color32::WHITE);
+    } else {
+        let art_rect = egui::Rect::from_min_max(
+            egui::pos2(left_rect.right(), screen.top()),
+            screen.right_bottom(),
+        );
+        draw_main_menu_illustration(ui, ui_state, screen, art_rect);
+    }
+    super::style::horizontal_scrim(
+        ui.painter(),
+        egui::Rect::from_min_max(screen.min, egui::pos2(screen.left() + screen.width() * 0.69, screen.bottom())),
+        egui::Color32::from_rgba_unmultiplied(6, 16, 16, 238),
+    );
     let action = draw_main_menu_left_panel(ui, ui_state, t, left_rect);
+    ui.painter().text(
+        content_rect.left_bottom() + egui::vec2(16.0, -16.0),
+        egui::Align2::LEFT_BOTTOM,
+        menu_build_label(),
+        egui::FontId::monospace(11.0),
+        war_text_muted(),
+    );
     draw_main_menu_bgm_button(ui, ui_state, t, content_rect);
     action
-}
-
-fn main_menu_control_width(total_width: f32) -> f32 {
-    let preferred =
-        (total_width * 0.36).clamp(MAIN_MENU_CONTROL_MIN_WIDTH, MAIN_MENU_CONTROL_MAX_WIDTH);
-    let max_left = total_width - MAIN_MENU_ART_MIN_WIDTH;
-    if max_left >= MAIN_MENU_CONTROL_MIN_WIDTH {
-        preferred.min(max_left)
-    } else {
-        (total_width * 0.40).clamp(280.0, MAIN_MENU_CONTROL_MIN_WIDTH)
-    }
 }
 
 fn draw_main_menu_left_panel(
@@ -282,20 +303,14 @@ fn draw_main_menu_left_panel(
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(inner)
-            .layout(egui::Layout::top_down(egui::Align::Center)),
+            .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
             ui.set_width(inner.width());
-            ui.add_space(4.0);
             banner_logo(ui, ui_state, t);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(menu_build_label())
-                        .size(12.0)
-                        .color(war_text_muted()),
-                )
-                .truncate(),
-            );
-            ui.add_space((inner.height() * 0.04).clamp(12.0, 24.0));
+            ui.add_space(16.0);
+            let (rule, _) = ui.allocate_exact_size(egui::vec2(68.0, 2.0), egui::Sense::hover());
+            ui.painter().rect_filled(rule, 0, war_gold());
+            ui.add_space(20.0);
 
             action = draw_main_menu_buttons(ui, ui_state, t);
 
@@ -326,7 +341,12 @@ fn draw_main_menu_buttons(
     let mut action = MainMenuAction::None;
     let mut hovered_illustration_index = None;
 
-    let new_game_response = main_menu_button(ui, button_width, &t.text("main-menu-new-game"));
+    let new_game_response = main_menu_button(
+        ui,
+        button_width,
+        UiIcon::NewGame,
+        &t.text("main-menu-new-game"),
+    );
     if new_game_response.hovered() {
         hovered_illustration_index = Some(1);
     }
@@ -335,7 +355,12 @@ fn draw_main_menu_buttons(
         ui_state.main_menu_new_game_open = true;
     }
     ui.add_space(MAIN_MENU_BUTTON_SPACING);
-    let load_game_response = main_menu_button(ui, button_width, &t.text("main-menu-load-game"));
+    let load_game_response = main_menu_button(
+        ui,
+        button_width,
+        UiIcon::Save,
+        &t.text("main-menu-load-game"),
+    );
     if load_game_response.hovered() {
         hovered_illustration_index = Some(2);
     }
@@ -345,7 +370,12 @@ fn draw_main_menu_buttons(
         ui_state.main_menu_load_game_open = true;
     }
     ui.add_space(MAIN_MENU_BUTTON_SPACING);
-    let officer_response = main_menu_button(ui, button_width, &t.text("main-menu-officers"));
+    let officer_response = main_menu_button(
+        ui,
+        button_width,
+        UiIcon::Officer,
+        &t.text("main-menu-officers"),
+    );
     if officer_response.hovered() {
         hovered_illustration_index = Some(3);
     }
@@ -354,7 +384,12 @@ fn draw_main_menu_buttons(
         open_officer_settings(ui_state);
     }
     ui.add_space(MAIN_MENU_BUTTON_SPACING);
-    let settings_response = main_menu_button(ui, button_width, &t.text("main-menu-settings"));
+    let settings_response = main_menu_button(
+        ui,
+        button_width,
+        UiIcon::Settings,
+        &t.text("main-menu-settings"),
+    );
     if settings_response.hovered() {
         hovered_illustration_index = Some(4);
     }
@@ -364,7 +399,7 @@ fn draw_main_menu_buttons(
         ui_state.settings_open = true;
     }
     ui.add_space(MAIN_MENU_BUTTON_SPACING);
-    let exit_response = main_menu_button(ui, button_width, &t.text("main-menu-exit"));
+    let exit_response = main_menu_button(ui, button_width, UiIcon::Exit, &t.text("main-menu-exit"));
     if exit_response.hovered() {
         hovered_illustration_index = Some(5);
     }
@@ -388,17 +423,38 @@ fn set_main_menu_hovered_illustration(
     }
 }
 
-fn main_menu_button(ui: &mut egui::Ui, width: f32, label: &str) -> egui::Response {
-    ui.add_sized(
-        [width, MAIN_MENU_BUTTON_HEIGHT],
-        egui::Button::new(
-            egui::RichText::new(label)
-                .size(15.5)
-                .color(war_gold())
-                .strong(),
-        )
-        .truncate(),
-    )
+fn main_menu_button(ui: &mut egui::Ui, width: f32, icon: UiIcon, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, MAIN_MENU_BUTTON_HEIGHT),
+        egui::Sense::click(),
+    );
+    let primary = matches!(icon, UiIcon::NewGame);
+    let highlighted = response.hovered() || response.has_focus();
+    let fill = match (primary, highlighted) {
+        (true, true) => egui::Color32::from_rgb(152, 77, 53),
+        (true, false) => egui::Color32::from_rgb(112, 54, 41),
+        (false, true) => egui::Color32::from_rgb(39, 57, 51),
+        (false, false) => egui::Color32::from_rgba_unmultiplied(20, 34, 32, 228),
+    };
+    let stroke = if primary || highlighted { war_gold() } else { war_border() };
+    ui.painter().rect(rect, 5, fill, egui::Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
+    let icon_box = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 24.0, rect.center().y),
+        egui::Vec2::splat(20.0),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(icon_box).layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| { ui_art::icon(ui, icon, 20.0); },
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 46.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(17.0),
+        war_text(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    response
 }
 
 fn draw_main_menu_bgm_button(
@@ -633,7 +689,10 @@ fn selected_faction_summary(ui: &mut egui::Ui, faction: Option<&Faction>, t: &Tr
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(138, 101, 58, 92)),
+        egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(138, 101, 58, 92),
+        ),
         egui::StrokeKind::Inside,
     );
 
@@ -648,7 +707,7 @@ fn selected_faction_summary(ui: &mut egui::Ui, faction: Option<&Faction>, t: &Tr
     painter.circle_stroke(
         marker_rect.center(),
         7.0,
-        egui::Stroke::new(1.0, war_gold()),
+        egui::Stroke::new(1.0_f32, war_gold()),
     );
 
     painter.text(
@@ -689,7 +748,7 @@ fn new_game_footer(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Translator
     } else {
         egui::Color32::from_rgb(45, 36, 27)
     })
-    .stroke(egui::Stroke::new(1.0, war_border()));
+    .stroke(egui::Stroke::new(1.0_f32, war_border()));
     if ui
         .add_enabled_ui(can_start, |ui| {
             ui.add_sized([ui.available_width(), NEW_GAME_START_BUTTON_HEIGHT], button)
@@ -788,12 +847,12 @@ fn selectable_card(
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, stroke_color),
+        egui::Stroke::new(1.0_f32, stroke_color),
         egui::StrokeKind::Inside,
     );
 
     let marker_center = egui::pos2(rect.left() + 18.0, rect.center().y);
-    painter.circle_stroke(marker_center, 8.0, egui::Stroke::new(1.0, stroke_color));
+    painter.circle_stroke(marker_center, 8.0, egui::Stroke::new(1.0_f32, stroke_color));
     if selected {
         painter.circle_filled(marker_center, 4.5, war_gold());
     } else if let Some(color) = marker_color {
@@ -848,65 +907,67 @@ fn faction_color(faction: &Faction) -> egui::Color32 {
 pub(super) fn load_game_menu(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Translator) {
     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_width(ui.available_width());
-        ui.heading(egui::RichText::new(t.text("load-game-title")).color(war_gold()));
-        ui.label(
-            egui::RichText::new(t.text_args(
+        ui.horizontal_wrapped(|ui| {
+            let directory = t.text_args(
                 "load-game-directory",
-                &args([(
-                    "path",
-                    ui_state.save_manager.base_dir().display().to_string(),
-                )]),
-            ))
-            .color(war_text_muted()),
-        );
-        if ui.button(t.text("load-game-refresh")).clicked() {
-            refresh_saves(ui_state);
+                &args([("path", ui_state.save_manager.base_dir().display().to_string())]),
+            );
+            if ui.button(t.text("load-game-refresh")).on_hover_text(directory).clicked() {
+                refresh_saves(ui_state);
+            }
+            ui.colored_label(war_text_muted(), t.text("load-game-safety-hint"));
+        });
+        for warning in &ui_state.save_directory_warnings {
+            ui.colored_label(
+                war_warning(),
+                t.text_args(
+                    "load-game-directory-warning",
+                    &args([("error", warning.clone())]),
+                ),
+            );
+        }
+        if !ui_state.message.is_empty() {
+            ui.colored_label(war_warning(), &ui_state.message);
         }
         ui.add_space(8.0);
         autosave_load_card(ui, ui_state, t);
         ui.add_space(8.0);
         let slots = ui_state.save_slots.clone();
         if slots.is_empty() {
-            ui.label(t.text("load-game-empty"));
+            ui.colored_label(war_text_muted(), t.text("load-game-empty"));
+            return;
         }
         egui::ScrollArea::vertical()
             .id_salt("main_menu_saves")
             .max_height(430.0)
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for slot in slots {
                     war_sub_panel_frame().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(t.text_args(
-                            "load-game-slot-line",
-                            &args([
-                                ("name", slot.display_name.clone()),
-                                ("year", slot.year.to_string()),
-                                ("month", slot.month.to_string()),
-                                ("turn", slot.turn.to_string()),
-                            ]),
-                        ));
-                        ui.horizontal(|ui| {
+                        if let Some(meta) = &slot.meta {
+                            ui.label(t.text_args(
+                                "load-game-slot-line",
+                                &args([
+                                    ("name", meta.display_name.clone()),
+                                    ("year", meta.year.to_string()),
+                                    ("month", meta.month.to_string()),
+                                    ("turn", meta.turn.to_string()),
+                                ]),
+                            ));
+                        } else {
+                            ui.label(&slot.slot_id);
+                        }
+                        save_entry_status(ui, &slot, t);
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button(t.text("load-game-load")).clicked() {
-                                match ui_state.save_manager.load_slot(&slot.slot_id) {
-                                    Ok(game) => enter_game(
-                                        ui_state,
-                                        game,
-                                        t.text_args(
-                                            "message-save-loaded",
-                                            &args([("name", slot.display_name.clone())]),
-                                        ),
-                                    ),
-                                    Err(error) => {
-                                        let _ = ui_state.save_manager.delete_slot(&slot.slot_id);
-                                        refresh_saves(ui_state);
-                                        ui_state.message = t.text_args(
-                                            "message-save-invalid-discarded",
-                                            &args([("error", error.to_string())]),
-                                        );
-                                    }
-                                }
+                                load_manual_save(ui_state, &slot.slot_id, false, t);
+                            }
+                            if slot.backup_meta.is_some()
+                                && ui.button(t.text("load-game-load-backup")).clicked()
+                            {
+                                load_manual_save(ui_state, &slot.slot_id, true, t);
                             }
                             if ui.button(t.text("load-game-delete")).clicked() {
                                 match ui_state.save_manager.delete_slot(&slot.slot_id) {
@@ -914,7 +975,13 @@ pub(super) fn load_game_menu(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &
                                         refresh_saves(ui_state);
                                         ui_state.message = t.text_args(
                                             "message-save-deleted",
-                                            &args([("name", slot.display_name.clone())]),
+                                            &args([(
+                                                "name",
+                                                slot.meta.as_ref().map_or_else(
+                                                    || slot.slot_id.clone(),
+                                                    |meta| meta.display_name.clone(),
+                                                ),
+                                            )]),
                                         );
                                     }
                                     Err(error) => ui_state.message = error.to_string(),
@@ -936,34 +1003,30 @@ fn autosave_load_card(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Transla
                 .color(war_gold())
                 .strong(),
         );
-        let Some(meta) = ui_state.autosave_meta.clone() else {
+        let Some(entry) = ui_state.autosave_entry.clone() else {
             ui.label(
                 egui::RichText::new(t.text("load-game-autosave-empty")).color(war_text_muted()),
             );
             return;
         };
-        ui.label(t.text_args(
-            "load-game-slot-line",
-            &args([
-                ("name", t.text("load-game-autosave-name")),
-                ("year", meta.year.to_string()),
-                ("month", meta.month.to_string()),
-                ("turn", meta.turn.to_string()),
-            ]),
-        ));
-        ui.horizontal(|ui| {
+        if let Some(meta) = &entry.meta {
+            ui.label(t.text_args(
+                "load-game-slot-line",
+                &args([
+                    ("name", t.text("load-game-autosave-name")),
+                    ("year", meta.year.to_string()),
+                    ("month", meta.month.to_string()),
+                    ("turn", meta.turn.to_string()),
+                ]),
+            ));
+        }
+        save_entry_status(ui, &entry, t);
+        ui.horizontal_wrapped(|ui| {
             if ui.button(t.text("load-game-load")).clicked() {
-                match ui_state.save_manager.load_autosave() {
-                    Ok(game) => enter_game(ui_state, game, t.text("message-autosave-loaded")),
-                    Err(error) => {
-                        let _ = ui_state.save_manager.delete_autosave();
-                        refresh_saves(ui_state);
-                        ui_state.message = t.text_args(
-                            "message-save-invalid-discarded",
-                            &args([("error", error.to_string())]),
-                        );
-                    }
-                }
+                load_automatic_save(ui_state, false, t);
+            }
+            if entry.backup_meta.is_some() && ui.button(t.text("load-game-load-backup")).clicked() {
+                load_automatic_save(ui_state, true, t);
             }
             if ui.button(t.text("load-game-delete")).clicked() {
                 match ui_state.save_manager.delete_autosave() {
@@ -976,6 +1039,28 @@ fn autosave_load_card(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Transla
             }
         });
     });
+}
+
+pub(super) fn save_entry_status(ui: &mut egui::Ui, entry: &SaveSlotEntry, t: &Translator) {
+    if let Some(issue) = &entry.primary_issue {
+        ui.colored_label(
+            war_warning(),
+            t.text_args("load-game-primary-issue", &args([("error", issue.clone())])),
+        );
+    }
+    if let Some(meta) = &entry.backup_meta {
+        ui.colored_label(
+            war_text_muted(),
+            t.text_args(
+                "load-game-backup-date",
+                &args([
+                    ("year", meta.year.to_string()),
+                    ("month", meta.month.to_string()),
+                    ("turn", meta.turn.to_string()),
+                ]),
+            ),
+        );
+    }
 }
 
 fn new_game_modal(ctx: &egui::Context, ui_state: &mut GameUiState, t: &Translator) {
@@ -1005,19 +1090,22 @@ fn load_game_modal(ctx: &egui::Context, ui_state: &mut GameUiState, t: &Translat
 
     let screen = ctx.content_rect();
     let width = (screen.width() * 0.52).clamp(480.0, 720.0);
-    let height = (screen.height() - HUD_MARGIN * 2.0).clamp(500.0, 700.0);
+    let height = (screen.height() - HUD_MARGIN * 2.0).clamp(300.0, 618.0);
     egui::Area::new(egui::Id::new("main_menu_load_game_modal"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             war_panel_frame().show(ui, |ui| {
                 ui.set_width(width);
-                ui.set_min_height(height);
                 if modal_title_bar(ui, t, &t.text("main-menu-load-game")) {
                     ui_state.main_menu_load_game_open = false;
                 }
                 ui.separator();
-                load_game_menu(ui, ui_state, t);
+                egui::ScrollArea::vertical()
+                    .id_salt("main_menu_load_content")
+                    .max_height(height - 60.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| load_game_menu(ui, ui_state, t));
             });
         });
 }
@@ -1156,7 +1244,7 @@ fn paint_illustration_stage(painter: &egui::Painter, rect: egui::Rect, art_rect:
         rect,
         12.0,
         egui::Stroke::new(
-            1.5,
+            1.5_f32,
             egui::Color32::from_rgba_unmultiplied(215, 162, 72, 210),
         ),
         egui::StrokeKind::Inside,
@@ -1448,7 +1536,7 @@ fn rgba16_to_rgba8(bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     let mut rgba = Vec::with_capacity(bytes.len() / 2);
-    for channel in bytes.chunks_exact(2) {
+    for channel in bytes.as_chunks::<2>().0 {
         let value = u16::from_le_bytes([channel[0], channel[1]]);
         rgba.push((value / 257) as u8);
     }
@@ -1461,7 +1549,7 @@ fn remove_flat_logo_background(rgba: &mut [u8], width: usize, height: usize) {
     }
 
     let background = estimate_edge_background_color(rgba, width, height);
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let distance = color_distance([pixel[0], pixel[1], pixel[2]], background);
         if distance >= BANNER_LOGO_BACKGROUND_ALPHA_THRESHOLD {
             continue;
@@ -1604,6 +1692,8 @@ fn officer_from_profile(profile: OfficerProfile, faction_id: &str) -> Officer {
         city_id: None,
         office_id: None,
         stats: profile.stats,
+        study_bonus: Default::default(),
+        equipment: None,
         loyalty: 80,
         birth_year: profile.birth_year.unwrap_or(0),
         gender: profile.gender.clone(),
@@ -1803,11 +1893,23 @@ fn officer_profile_edit_form(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &
             ui.end_row();
 
             ui.label(t.text("officer-field-birth-year"));
-            ui.text_edit_singleline(&mut draft.birth_year);
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut draft.birth_year);
+                ui.checkbox(
+                    &mut draft.birth_year_estimated,
+                    t.text("officer-date-estimated"),
+                );
+            });
             ui.end_row();
 
             ui.label(t.text("officer-field-death-year"));
-            ui.text_edit_singleline(&mut draft.death_year);
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut draft.death_year);
+                ui.checkbox(
+                    &mut draft.death_year_estimated,
+                    t.text("officer-date-estimated"),
+                );
+            });
             ui.end_row();
 
             ui.label(t.text("officer-field-gender"));
@@ -1933,7 +2035,7 @@ fn officer_profile_portrait_panel(
     let Some(draft) = ui_state.officer_edit_draft.clone() else {
         return;
     };
-    let path = officer_portrait_path(&draft.id);
+    let path = resolved_officer_portrait_path(&draft.id);
     let has_portrait = path.as_ref().is_ok_and(|path| path.is_file());
     let task_state = ui_state.officer_portraits.task_state(&draft.id);
     let generating = matches!(task_state, OfficerPortraitTaskState::Generating);
@@ -2061,6 +2163,8 @@ fn draft_to_update(draft: &OfficerEditDraft) -> Result<OfficerProfileUpdate, Str
         native_place: optional_text(&draft.native_place),
         birth_year: optional_year(&draft.birth_year, "officer-field-birth-year")?,
         death_year: optional_year(&draft.death_year, "officer-field-death-year")?,
+        birth_year_estimated: !draft.birth_year.trim().is_empty() && draft.birth_year_estimated,
+        death_year_estimated: !draft.death_year.trim().is_empty() && draft.death_year_estimated,
         gender: draft.gender.clone(),
         stats: OfficerStats {
             leadership: draft.leadership,
@@ -2136,6 +2240,8 @@ mod tests {
             native_place: Some("涿郡涿县".to_string()),
             birth_year: Some(161),
             death_year: Some(223),
+            birth_year_estimated: false,
+            death_year_estimated: false,
             gender: OfficerGender::Male,
             stats: OfficerStats {
                 leadership: 76,

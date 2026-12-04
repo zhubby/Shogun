@@ -84,12 +84,13 @@ fn officer_info_json(state: &GameState, officer: &Officer) -> Value {
             official_post_spec(office_id).map(|spec| spec.name)
         }),
         "stats": {
-            "leadership": officer.stats.leadership,
-            "strength": officer.stats.strength,
-            "intelligence": officer.stats.intelligence,
-            "politics": officer.stats.politics,
-            "charm": officer.stats.charm
+            "leadership": officer.effective_stats().leadership,
+            "strength": officer.effective_stats().strength,
+            "intelligence": officer.effective_stats().intelligence,
+            "politics": officer.effective_stats().politics,
+            "charm": officer.effective_stats().charm
         },
+        "equipment": officer.equipment,
         "profile": {
             "courtesy_name": profile.and_then(|profile| profile.courtesy_name.as_deref()),
             "native_place": profile.and_then(|profile| profile.native_place.as_deref()),

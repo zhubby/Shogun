@@ -1,14 +1,18 @@
 use crate::game::*;
 use bevy_egui::egui;
+use std::time::Duration;
 
 use super::super::i18n::{Translator, args};
-use super::super::labels::{confidence_label, officer_gender_label, officer_relationship_label};
+use super::super::labels::{
+    confidence_label, officer_age_label, officer_gender_label, officer_relationship_label,
+};
+use super::super::officer_history::{OfficerHistoryCache, OfficerHistoryState};
 use super::super::officer_portrait_ui::{
     officer_portrait_status_line, paint_officer_portrait_preview,
 };
 use super::super::portraits::{
     OFFICER_PORTRAIT_ASPECT_HEIGHT, OFFICER_PORTRAIT_ASPECT_WIDTH, OfficerPortraitStore,
-    OfficerPortraitTaskState, officer_portrait_path,
+    OfficerPortraitTaskState, resolved_officer_portrait_path,
 };
 use super::super::runtime::CoreAsyncRuntime;
 use super::super::state::{GameUiState, OfficerEditDraft};
@@ -46,6 +50,7 @@ pub(super) fn officer_detail_modal(
             t,
             screen,
             game,
+            &mut ui_state.officer_history,
         ),
         None => ui_state.officer_detail_id.is_some(),
     };
@@ -68,6 +73,7 @@ pub(in crate::core) fn officer_detail_modal_for_game(
     t: &Translator,
     screen: egui::Rect,
     game: &GameState,
+    history_cache: &mut OfficerHistoryCache,
 ) -> bool {
     let Some(officer_id) = officer_detail_id else {
         return false;
@@ -101,11 +107,38 @@ pub(in crate::core) fn officer_detail_modal_for_game(
                     ui.separator();
                     officer_detail_header(ui, game, officer, t);
                     ui.separator();
+                    let tab_id = egui::Id::new(("officer_detail_history_tab", &officer.id));
+                    let mut show_history =
+                        ctx.data(|data| data.get_temp::<bool>(tab_id).unwrap_or_default());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut show_history,
+                            false,
+                            t.text("officer-tab-overview"),
+                        );
+                        ui.selectable_value(
+                            &mut show_history,
+                            true,
+                            t.text("officer-tab-timeline"),
+                        );
+                    });
+                    ctx.data_mut(|data| data.insert_temp(tab_id, show_history));
+                    ui.separator();
                     egui::ScrollArea::vertical()
-                        .id_salt(("officer_detail_body", &officer.id))
-                        .max_height(height - 126.0)
+                        .id_salt(("officer_detail_body", &officer.id, show_history))
+                        .max_height(height - 166.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            if show_history {
+                                officer_detail_timeline(
+                                    ui,
+                                    &officer.id,
+                                    history_cache,
+                                    portrait_context.async_runtime,
+                                    t,
+                                );
+                                return;
+                            }
                             ui.columns(2, |columns| {
                                 columns[0].set_width((width * 0.36).clamp(278.0, 340.0));
                                 officer_detail_portrait_section(
@@ -170,7 +203,8 @@ fn officer_detail_header(ui: &mut egui::Ui, game: &GameState, officer: &Officer,
                 ("native_place", native_place),
                 ("life", life),
             ]),
-        ));
+        ))
+        .on_hover_text(t.text("officer-date-note"));
         ui.separator();
         ui.label(t.text_args(
             "officer-detail-header-posting",
@@ -187,7 +221,7 @@ fn officer_detail_portrait_section(
     t: &Translator,
 ) {
     let draft = OfficerEditDraft::from_officer(officer);
-    let path = officer_portrait_path(&draft.id);
+    let path = resolved_officer_portrait_path(&draft.id);
     let has_portrait = path.as_ref().is_ok_and(|path| path.is_file());
     let task_state = portrait_context.store.task_state(&draft.id);
     let generating = matches!(task_state, OfficerPortraitTaskState::Generating);
@@ -265,7 +299,7 @@ fn officer_detail_status_section(
         detail_kv(
             ui,
             &t.text("officer-column-age"),
-            officer.age_at(game.year).to_string(),
+            officer_age_label(officer, game.year, t),
         );
         detail_kv(
             ui,
@@ -297,11 +331,51 @@ fn officer_detail_status_section(
 fn officer_detail_stats_section(ui: &mut egui::Ui, officer: &Officer, t: &Translator) {
     war_sub_panel_frame().show(ui, |ui| {
         officer_detail_section_title(ui, &t.text("officer-detail-section-stats"));
-        ability_bar(ui, t.text("stat-leadership"), officer.stats.leadership);
-        ability_bar(ui, t.text("stat-strength"), officer.stats.strength);
-        ability_bar(ui, t.text("stat-intelligence"), officer.stats.intelligence);
-        ability_bar(ui, t.text("stat-politics"), officer.stats.politics);
-        ability_bar(ui, t.text("stat-charm"), officer.stats.charm);
+        ability_bar(
+            ui,
+            t.text("stat-leadership"),
+            officer.effective_stats().leadership,
+        );
+        ability_bar(
+            ui,
+            t.text("stat-strength"),
+            officer.effective_stats().strength,
+        );
+        ability_bar(
+            ui,
+            t.text("stat-intelligence"),
+            officer.effective_stats().intelligence,
+        );
+        ability_bar(
+            ui,
+            t.text("stat-politics"),
+            officer.effective_stats().politics,
+        );
+        ability_bar(ui, t.text("stat-charm"), officer.effective_stats().charm);
+        ui.separator();
+        officer_detail_section_title(ui, &t.text("study-progress-title"));
+        let learned: Vec<_> = StudyFocus::ALL
+            .into_iter()
+            .filter(|focus| focus.value(officer.study_bonus) > 0)
+            .map(|focus| format!("{} +{}", focus.label(), focus.value(officer.study_bonus)))
+            .collect();
+        if learned.is_empty() {
+            ui.label(t.text("study-none"));
+        } else {
+            ui.label(learned.join("、"));
+        }
+        ui.separator();
+        officer_detail_section_title(ui, &t.text("command-equipment"));
+        ui.label(
+            officer
+                .equipment
+                .map(|equipment| super::super::labels::equipment_label(t, equipment))
+                .unwrap_or_else(|| t.text("none")),
+        );
+        if let Some(equipment) = officer.equipment {
+            ui.label(super::super::labels::equipment_effect_text(t, equipment));
+        }
+        ui.colored_label(war_text_muted(), t.text("equipment-stats-hint"));
     });
 }
 
@@ -371,6 +445,111 @@ fn officer_detail_section_title(ui: &mut egui::Ui, title: &str) {
     ui.add_space(4.0);
 }
 
+fn officer_detail_timeline(
+    ui: &mut egui::Ui,
+    officer_id: &str,
+    cache: &mut OfficerHistoryCache,
+    runtime: &CoreAsyncRuntime,
+    t: &Translator,
+) {
+    match cache.state() {
+        OfficerHistoryState::Unloaded => {
+            cache.request(runtime);
+            ui.label(t.text("officer-timeline-loading"));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        OfficerHistoryState::Loading => {
+            ui.label(t.text("officer-timeline-loading"));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        OfficerHistoryState::Failed => {
+            ui.label(t.text("officer-timeline-unavailable"));
+            if ui.button(t.text("officer-timeline-retry")).clicked() {
+                cache.request(runtime);
+            }
+        }
+        OfficerHistoryState::Ready(histories) => {
+            let Some(history) = histories.get(officer_id) else {
+                ui.colored_label(war_text_muted(), t.text("officer-timeline-empty"));
+                return;
+            };
+            if history.events.is_empty() {
+                ui.colored_label(war_text_muted(), t.text("officer-timeline-empty"));
+            } else {
+                ui.colored_label(war_text_muted(), t.text("officer-timeline-hint"));
+                for entry in &history.events {
+                    officer_timeline_entry(ui, entry, t);
+                }
+            }
+            if !history.sources.is_empty() {
+                ui.add_space(8.0);
+                officer_detail_section_title(ui, &t.text("officer-timeline-sources"));
+                for source in &history.sources {
+                    if let Some(url) = source
+                        .url
+                        .as_deref()
+                        .filter(|url| url.starts_with("https://"))
+                    {
+                        ui.hyperlink_to(&source.title, url);
+                    } else {
+                        ui.label(&source.title);
+                    }
+                    if !source.notes.trim().is_empty() {
+                        ui.colored_label(war_text_muted(), &source.notes);
+                    }
+                    ui.add_space(5.0);
+                }
+            }
+        }
+    }
+}
+
+fn officer_timeline_entry(ui: &mut egui::Ui, entry: &OfficerHistoryEvent, t: &Translator) {
+    let event = &entry.event;
+    let label = match event.kind {
+        LifeEventKind::Appear => "officer-timeline-appear",
+        LifeEventKind::ServeFaction => "officer-timeline-service",
+        LifeEventKind::MoveToCity => "officer-timeline-move",
+        LifeEventKind::BecomeUnavailable => "officer-timeline-departure",
+        LifeEventKind::Die => "officer-timeline-death",
+    };
+    let date = if event.kind == LifeEventKind::Die {
+        t.text_args(
+            "officer-timeline-year",
+            &args([("year", event.year.to_string())]),
+        )
+    } else {
+        t.text_args(
+            "officer-timeline-date",
+            &args([
+                ("year", event.year.to_string()),
+                ("month", event.month.to_string()),
+            ]),
+        )
+    };
+    war_sub_panel_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(date).color(war_gold()).strong());
+            ui.label(t.text(label));
+            if let Some(faction) = &entry.faction_name {
+                ui.label(faction);
+            }
+            if let Some(city) = &entry.city_name {
+                ui.label(city);
+            }
+        });
+        let notes = event.notes.trim();
+        if !notes.is_empty() {
+            let notes = notes
+                .strip_prefix("expansion_003 ")
+                .or_else(|| notes.strip_prefix("Characters_of_the_Three_Kingdoms "))
+                .unwrap_or(notes);
+            ui.colored_label(war_text_muted(), notes);
+        }
+    });
+    ui.add_space(5.0);
+}
+
 fn detail_kv(ui: &mut egui::Ui, key: &str, value: String) {
     ui.horizontal_wrapped(|ui| {
         ui.add_sized(
@@ -407,16 +586,35 @@ fn ability_color(value: u8) -> egui::Color32 {
 
 fn officer_life_span(officer: &Officer, t: &Translator) -> String {
     let profile = officer.profile.as_ref();
+    let date = |year: i32, estimated: bool| {
+        if estimated {
+            t.text_args(
+                "officer-estimated-date",
+                &args([("value", year.to_string())]),
+            )
+        } else {
+            year.to_string()
+        }
+    };
     let birth = profile
         .and_then(|profile| profile.birth_year)
-        .or((officer.birth_year != 0).then_some(officer.birth_year))
-        .map(|year| year.to_string())
+        .map(|year| {
+            date(
+                year,
+                profile.is_some_and(|profile| profile.birth_year_estimated),
+            )
+        })
         .unwrap_or_else(|| t.text("unknown"));
     let death = profile
         .and_then(|profile| profile.death_year)
-        .map(|year| year.to_string())
+        .map(|year| {
+            date(
+                year,
+                profile.is_some_and(|profile| profile.death_year_estimated),
+            )
+        })
         .unwrap_or_else(|| t.text("unknown"));
-    format!("{birth}-{death}")
+    format!("{birth}—{death}")
 }
 
 fn officer_city_detail_name(game: &GameState, officer: &Officer, t: &Translator) -> String {
@@ -674,7 +872,10 @@ fn relationship_graph(ui: &mut egui::Ui, graph: &OfficerRelationshipGraph, t: &T
     painter.rect_stroke(
         rect.shrink(1.0),
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(138, 101, 58, 95)),
+        egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(138, 101, 58, 95),
+        ),
         egui::StrokeKind::Inside,
     );
 
@@ -698,7 +899,7 @@ fn relationship_graph(ui: &mut egui::Ui, graph: &OfficerRelationshipGraph, t: &T
             center.y + angle.sin() * radius_y,
         );
         let color = relationship_kind_color(edge.kind);
-        painter.line_segment([center, pos], egui::Stroke::new(1.6, color));
+        painter.line_segment([center, pos], egui::Stroke::new(1.6_f32, color));
         painter.text(
             center.lerp(pos, 0.55),
             egui::Align2::CENTER_CENTER,
@@ -745,7 +946,7 @@ fn draw_relationship_node(
         radius,
         egui::Color32::from_rgba_unmultiplied(35, 29, 22, 235),
     );
-    painter.circle_stroke(center, radius, egui::Stroke::new(1.4, color));
+    painter.circle_stroke(center, radius, egui::Stroke::new(1.4_f32, color));
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
@@ -759,6 +960,20 @@ fn draw_relationship_node(
 mod tests {
     use super::super::test_support::{ui_state_with_game, zh};
     use super::*;
+
+    #[test]
+    fn recorded_life_span_does_not_present_runtime_fallback_as_history() {
+        let catalog = SqliteHistoricalCatalog::in_memory_from_seed().unwrap();
+        let game = catalog.build_game("ad190", "cao_cao").unwrap();
+        let officer = &game.officers["huangfu_song"];
+        assert!(officer.birth_year != 0);
+        assert_eq!(officer_life_span(officer, &zh()), "未知—约195");
+        let early = catalog.build_game("ad180", "yellow_turban").unwrap();
+        assert_eq!(
+            officer_life_span(&early.officers["bo_cai"], &zh()),
+            "约152—未知"
+        );
+    }
     #[test]
     fn dynamic_relationship_lines_include_current_game_relationships() {
         let mut state = ui_state_with_game();

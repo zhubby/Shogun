@@ -53,7 +53,11 @@ package-macos: icons-macos
 	chmod +x "$(MACOS_APP)/Contents/MacOS/$(BIN_NAME)"
 	cp packaging/macos/Info.plist "$(MACOS_APP)/Contents/Info.plist"
 	cp packaging/macos/$(APP_NAME).icns "$(MACOS_APP)/Contents/Resources/$(APP_NAME).icns"
-	cp -R assets "$(MACOS_APP)/Contents/Resources/assets"
+	cargo run --release --locked -j 1 --bin $(BIN_NAME) -- --stage-runtime-assets assets "$(MACOS_APP)/Contents/Resources/assets"
+	cp packaging/ASSET-SOURCES.zh-CN.md "$(MACOS_APP)/Contents/Resources/ASSET-SOURCES.zh-CN.md"
+	cp LICENSE packaging/THIRD-PARTY-NOTICES.zh-CN.md "$(MACOS_APP)/Contents/Resources/"
+	cp vendor/winit/LICENSE "$(MACOS_APP)/Contents/Resources/winit-LICENSE.txt"
+	cp vendor/winit/SHOGUN-PATCH.md "$(MACOS_APP)/Contents/Resources/winit-SHOGUN-PATCH.md"
 	cd "$(DIST_DIR)/macos" && zip -qry "../$(APP_NAME)-$(VERSION)-macos.zip" "$(APP_NAME).app"
 
 package-linux: icons-linux
@@ -63,19 +67,17 @@ package-linux: icons-linux
 	cp "target/$(LINUX_TARGET)/release/$(BIN_NAME)" "$(LINUX_STAGE)/libexec/$(BIN_NAME)/$(BIN_NAME)-bin"
 	printf '#!/bin/sh\nscript_dir="$$(CDPATH= cd -- "$$(dirname -- "$$0")" && pwd)"\nprefix="$$(CDPATH= cd -- "$$script_dir/.." && pwd)"\ncd "$$prefix/share/$(BIN_NAME)" || exit 1\nexec "$$prefix/libexec/$(BIN_NAME)/$(BIN_NAME)-bin" "$$@"\n' > "$(LINUX_STAGE)/bin/$(BIN_NAME)"
 	chmod +x "$(LINUX_STAGE)/bin/$(BIN_NAME)"
-	cp -R assets "$(LINUX_STAGE)/share/$(BIN_NAME)/assets"
+	cargo run --release --locked -j 1 --bin $(BIN_NAME) -- --stage-runtime-assets assets "$(LINUX_STAGE)/share/$(BIN_NAME)/assets"
+	cp packaging/ASSET-SOURCES.zh-CN.md "$(LINUX_STAGE)/share/$(BIN_NAME)/ASSET-SOURCES.zh-CN.md"
+	cp LICENSE packaging/THIRD-PARTY-NOTICES.zh-CN.md "$(LINUX_STAGE)/share/$(BIN_NAME)/"
+	cp vendor/winit/LICENSE "$(LINUX_STAGE)/share/$(BIN_NAME)/winit-LICENSE.txt"
+	cp vendor/winit/SHOGUN-PATCH.md "$(LINUX_STAGE)/share/$(BIN_NAME)/winit-SHOGUN-PATCH.md"
 	cp packaging/linux/$(APP_ID).desktop "$(LINUX_STAGE)/share/applications/$(APP_ID).desktop"
 	cp -R packaging/linux/hicolor/* "$(LINUX_STAGE)/share/icons/hicolor/"
 	tar -C "$(DIST_DIR)/linux" -czf "$(DIST_DIR)/$(BIN_NAME)-$(VERSION)-linux.tar.gz" "$(BIN_NAME)-$(VERSION)"
 
-package-windows: icons-windows
-	cargo build --release --target "$(WINDOWS_TARGET)"
-	rm -rf "$(WINDOWS_STAGE)" "$(DIST_DIR)/$(BIN_NAME)-$(VERSION)-windows.zip"
-	mkdir -p "$(WINDOWS_STAGE)"
-	cp "target/$(WINDOWS_TARGET)/release/$(BIN_NAME).exe" "$(WINDOWS_STAGE)/$(BIN_NAME).exe"
-	cp -R assets "$(WINDOWS_STAGE)/assets"
-	cp packaging/windows/$(APP_NAME).ico "$(WINDOWS_STAGE)/$(APP_NAME).ico"
-	cd "$(DIST_DIR)/windows" && zip -qry "../$(BIN_NAME)-$(VERSION)-windows.zip" "$(BIN_NAME)-$(VERSION)"
+package-windows:
+	powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/package.ps1
 
 clean-package:
 	rm -rf "$(DIST_DIR)"

@@ -1,6 +1,168 @@
 use crate::game::*;
 
-use super::i18n::Translator;
+use super::i18n::{Translator, args};
+
+pub(super) fn officer_age_label(officer: &Officer, year: i32, t: &Translator) -> String {
+    if officer.birth_year == 0 {
+        return t.text("unknown");
+    }
+    let age = officer.age_at(year).to_string();
+    if officer.age_is_estimated() {
+        t.text_args("officer-estimated-date", &args([("value", age)]))
+    } else {
+        age
+    }
+}
+
+pub(super) fn army_movement_status_label(
+    game: &GameState,
+    movement: &ArmyMovement,
+    t: &Translator,
+) -> String {
+    if movement.kind == ArmyMovementKind::Transfer && movement.stock_delivery_waiting {
+        return t.text("army-stock-waiting");
+    }
+    if movement.kind == ArmyMovementKind::Expedition
+        && movement
+            .siege_started_turn
+            .is_some_and(|turn| turn <= game.turn)
+    {
+        return t.text("army-stage-siege");
+    }
+    if movement.arrival_turn <= game.turn {
+        return t.text("army-arrives-this-month");
+    }
+    let Some((year, month)) = campaign_date_at_turn(game, movement.arrival_turn) else {
+        return t.text("travel-unknown");
+    };
+    t.text_args(
+        "army-arrival-date",
+        &args([
+            ("year", year.to_string()),
+            ("month", month.to_string()),
+            (
+                "months",
+                movement.arrival_turn.saturating_sub(game.turn).to_string(),
+            ),
+        ]),
+    )
+}
+
+pub(super) fn transfer_command_label(t: &Translator, command: &Command) -> String {
+    let CommandKind::Transfer {
+        troops,
+        resources,
+        stock,
+        ..
+    } = &command.kind
+    else {
+        return command.summary();
+    };
+    if !stock.is_empty() {
+        return t.text_args(
+            "transfer-stock-summary",
+            &args([("goods", stock.summary())]),
+        );
+    }
+    if !resources.is_empty() {
+        return t.text_args(
+            "transfer-resource-summary",
+            &super::i18n::args([
+                ("gold", resources.gold.to_string()),
+                ("food", resources.food.to_string()),
+                ("materials", resources.materials.to_string()),
+            ]),
+        );
+    }
+    if troops.is_empty() {
+        let mut officers = std::collections::BTreeSet::new();
+        command.collect_officer_ids(&mut officers);
+        return t.text_args(
+            "transfer-officer-count",
+            &super::i18n::args([("count", officers.len().to_string())]),
+        );
+    }
+    t.text_args(
+        "command-title-transfer",
+        &super::i18n::args([("troops", troops.total().to_string())]),
+    )
+}
+
+pub(super) fn item_label(t: &Translator, item: ItemKind) -> String {
+    t.text(&format!("item-{}", item.id()))
+}
+
+pub(super) fn equipment_label(t: &Translator, equipment: EquipmentKind) -> String {
+    t.text(&format!("equipment-{}", equipment.id()))
+}
+
+pub(super) fn equipment_action_label(t: &Translator, action: EquipmentAction) -> String {
+    t.text(match action {
+        EquipmentAction::Purchase => "item-action-purchase",
+        EquipmentAction::Equip => "equipment-action-equip",
+        EquipmentAction::Unequip => "equipment-action-unequip",
+        EquipmentAction::Sell => "item-action-sell",
+    })
+}
+
+pub(super) fn outfit_label(
+    t: &Translator,
+    equipment: EquipmentKind,
+    action: EquipmentAction,
+) -> String {
+    t.text_args(
+        "command-title-provision",
+        &super::i18n::args([
+            ("action", equipment_action_label(t, action)),
+            ("item", equipment_label(t, equipment)),
+        ]),
+    )
+}
+
+pub(super) fn equipment_effect_text(t: &Translator, equipment: EquipmentKind) -> String {
+    let bonus = equipment.stat_bonus();
+    t.text_args(
+        &format!("equipment-{}-effect", equipment.id()),
+        &super::i18n::args([
+            (
+                "stat",
+                bonus
+                    .leadership
+                    .max(bonus.strength)
+                    .max(bonus.intelligence)
+                    .max(bonus.politics)
+                    .max(bonus.charm)
+                    .to_string(),
+            ),
+            ("capacity", equipment.command_capacity_bonus().to_string()),
+            ("battle", equipment.battle_percent().to_string()),
+            ("siege", equipment.siege_percent().to_string()),
+            ("gold", equipment.governor_gold().to_string()),
+            ("food", equipment.governor_food().to_string()),
+            ("defense", equipment.governor_defense_percent().to_string()),
+            ("recruitment", equipment.recruitment_bonus().to_string()),
+            ("recovery", equipment.wounded_recovery().to_string()),
+        ]),
+    )
+}
+
+pub(super) fn item_action_label(t: &Translator, action: ItemAction) -> String {
+    t.text(match action {
+        ItemAction::Purchase => "item-action-purchase",
+        ItemAction::Use => "item-action-use",
+        ItemAction::Sell => "item-action-sell",
+    })
+}
+
+pub(super) fn provision_label(t: &Translator, item: ItemKind, action: ItemAction) -> String {
+    t.text_args(
+        "command-title-provision",
+        &super::i18n::args([
+            ("action", item_action_label(t, action)),
+            ("item", item_label(t, item)),
+        ]),
+    )
+}
 
 pub(super) fn development_focus_label(t: &Translator, focus: &DevelopmentFocus) -> String {
     match focus {
@@ -8,14 +170,6 @@ pub(super) fn development_focus_label(t: &Translator, focus: &DevelopmentFocus) 
         DevelopmentFocus::Commerce => t.text("development-focus-commerce"),
         DevelopmentFocus::Defense => t.text("development-focus-defense"),
         DevelopmentFocus::Order => t.text("development-focus-order"),
-    }
-}
-
-pub(super) fn diplomacy_label(t: &Translator, proposal: &DiplomacyProposal) -> String {
-    match proposal {
-        DiplomacyProposal::ImproveRelations => t.text("diplomacy-improve-relations"),
-        DiplomacyProposal::Truce => t.text("diplomacy-truce"),
-        DiplomacyProposal::DeclareWar => t.text("diplomacy-declare-war"),
     }
 }
 
@@ -27,6 +181,7 @@ pub(super) fn diplomacy_action_label(t: &Translator, action: DiplomacyActionKind
         DiplomacyActionKind::DeclareWar => t.text("diplomacy-action-declare-war"),
         DiplomacyActionKind::PassageRight => t.text("diplomacy-action-passage-right"),
         DiplomacyActionKind::ResourceExchange => t.text("diplomacy-action-resource-exchange"),
+        DiplomacyActionKind::DemandSurrender => t.text("diplomacy-action-surrender"),
     }
 }
 
@@ -98,34 +253,107 @@ mod tests {
     use crate::core::i18n::{Translator, UiLanguage};
 
     #[test]
-    fn enum_labels_translate_in_chinese_and_english() {
+    fn recorded_and_estimated_ages_are_distinct_in_chinese() {
+        let catalog = SqliteHistoricalCatalog::in_memory_from_seed().unwrap();
+        let game = catalog.build_game("ad180", "yellow_turban").unwrap();
+        let estimated = &game.officers["bo_cai"];
+        let mut recorded = estimated.clone();
+        recorded.profile.as_mut().unwrap().birth_year_estimated = false;
         let zh = Translator::new(UiLanguage::SimplifiedChinese);
-        let en = Translator::new(UiLanguage::English);
+        assert_eq!(officer_age_label(estimated, 180, &zh), "约28");
+        assert_eq!(officer_age_label(&recorded, 180, &zh), "28");
+        let mut unknown = estimated.clone();
+        unknown.birth_year = 0;
+        assert_eq!(officer_age_label(&unknown, 180, &zh), zh.text("unknown"));
+    }
+
+    #[test]
+    fn enum_labels_resolve_in_chinese() {
+        let zh = Translator::new(UiLanguage::SimplifiedChinese);
 
         assert_eq!(
             development_focus_label(&zh, &DevelopmentFocus::Agriculture),
             "农业"
         );
-        assert_eq!(
-            development_focus_label(&en, &DevelopmentFocus::Agriculture),
-            "Agriculture"
-        );
         assert_eq!(troop_kind_label(&zh, TroopKind::Cavalry), "骑兵");
-        assert_eq!(troop_kind_label(&en, TroopKind::Cavalry), "Cavalry");
-        assert_eq!(diplomacy_label(&zh, &DiplomacyProposal::DeclareWar), "宣战");
-        assert_eq!(
-            diplomacy_label(&en, &DiplomacyProposal::DeclareWar),
-            "Declare War"
-        );
         assert_eq!(
             diplomacy_action_label(&zh, DiplomacyActionKind::PassageRight),
             "借道"
         );
-        assert_eq!(
-            diplomacy_action_label(&en, DiplomacyActionKind::PassageRight),
-            "Passage"
-        );
         assert_eq!(confidence_label(&zh, &SourceConfidence::High), "高");
-        assert_eq!(confidence_label(&en, &SourceConfidence::High), "High");
+    }
+
+    #[test]
+    fn army_status_distinguishes_marching_due_arrivals_and_sieges_in_chinese() {
+        let mut game = SqliteHistoricalCatalog::in_memory_from_seed()
+            .unwrap()
+            .build_game("ad200", "liu_bei")
+            .unwrap();
+        game.year = 200;
+        game.month = 11;
+        game.turn = 10;
+        let mut army = ArmyMovement {
+            kind: ArmyMovementKind::Expedition,
+            issuer_faction_id: "liu_bei".into(),
+            source_city_id: "pingyuan".into(),
+            target_city_id: "xuchang".into(),
+            commander_id: "liu_bei".into(),
+            officer_ids: vec!["liu_bei".into()],
+            troops: TroopPool::new(1000, 0, 0),
+            cargo: ResourceBundle::default(),
+            stock: Default::default(),
+            stock_delivery_waiting: false,
+            food_supply: 20,
+            wounded_troops: TroopPool::default(),
+            assignments: Vec::new(),
+            siege_started_turn: None,
+            training: 50,
+            distance_li: 1600,
+            departure_turn: 9,
+            arrival_turn: 13,
+        };
+        for language in UiLanguage::available() {
+            let t = Translator::new(*language);
+            army.arrival_turn = 13;
+            army.siege_started_turn = None;
+            let label = army_movement_status_label(&game, &army, &t);
+            assert!(label.contains("201"));
+            assert!(!label.contains("army-"));
+            army.arrival_turn = game.turn;
+            assert_eq!(
+                army_movement_status_label(&game, &army, &t),
+                t.text("army-arrives-this-month")
+            );
+            army.siege_started_turn = Some(8);
+            assert_eq!(
+                army_movement_status_label(&game, &army, &t),
+                t.text("army-stage-siege")
+            );
+        }
+    }
+
+    #[test]
+    fn equipment_labels_and_numeric_effects_resolve_in_chinese() {
+        for &language in UiLanguage::available() {
+            let t = Translator::new(language);
+            for equipment in EquipmentKind::ALL {
+                let label = equipment_label(&t, equipment);
+                assert!(!label.is_empty());
+                assert!(!label.starts_with("equipment-"));
+                let effect = equipment_effect_text(&t, equipment);
+                assert!(!effect.starts_with("equipment-"));
+                assert!(!effect.contains('$'));
+                assert!(!effect.contains('{'));
+                assert!(!effect.contains('\u{fffd}'));
+                for action in [
+                    EquipmentAction::Purchase,
+                    EquipmentAction::Equip,
+                    EquipmentAction::Unequip,
+                    EquipmentAction::Sell,
+                ] {
+                    assert!(outfit_label(&t, equipment, action).contains(&label));
+                }
+            }
+        }
     }
 }

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const CITY_MAX_LEVEL: u8 = 10;
 pub const FACILITY_MAX_LEVEL: u8 = 5;
+/// Automatic replacements retain five civilians for each able or wounded soldier.
+pub const CIVILIANS_PER_GARRISON_SOLDIER: u32 = 5;
 pub const ALL_FACILITY_KINDS: [FacilityKind; 13] = [
     FacilityKind::Farmland,
     FacilityKind::Irrigation,
@@ -105,7 +107,6 @@ pub struct City {
     pub food: i32,
     pub materials: i32,
     pub troops: TroopPool,
-    #[serde(default)]
     pub wounded_troops: TroopPool,
     pub training: u8,
     pub agriculture: u16,
@@ -118,6 +119,25 @@ pub struct City {
 }
 
 impl City {
+    /// Local standing-force target; manual emergency drafts may exceed it.
+    pub fn standing_garrison_limit(&self) -> u32 {
+        6_000 + u32::from(self.level.clamp(1, CITY_MAX_LEVEL)) * 2_000
+    }
+
+    pub fn sustainable_recruitment_room(&self) -> u32 {
+        self.recruitment_room_for_population(self.population)
+    }
+
+    fn recruitment_room_for_population(&self, population: u32) -> u32 {
+        recruitment_room(population, self.troops, self.wounded_troops).min(
+            self.standing_garrison_limit().saturating_sub(
+                self.troops
+                    .total()
+                    .saturating_add(self.wounded_troops.total()),
+            ),
+        )
+    }
+
     pub fn clamp_fields(&mut self) {
         self.level = self.level.clamp(1, CITY_MAX_LEVEL);
         self.training = self.training.min(100);
@@ -280,7 +300,7 @@ pub struct FacilitySpec {
     pub monthly_per_level: CityEconomyEffects,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CityMonthlyProjection {
     pub gross_gold: i32,
     pub gross_food: i32,
@@ -556,6 +576,15 @@ pub fn project_city_monthly_change_with_effects(
     officer_salary: i32,
     extra_effects: CityEconomyEffects,
 ) -> CityMonthlyProjection {
+    project_city_monthly_change_with_siege(city, officer_salary, extra_effects, false)
+}
+
+pub(super) fn project_city_monthly_change_with_siege(
+    city: &City,
+    officer_salary: i32,
+    extra_effects: CityEconomyEffects,
+    besieged: bool,
+) -> CityMonthlyProjection {
     let mut effects = city_facility_effects(city);
     effects.add(extra_effects);
     let level = i32::from(city.level.clamp(1, CITY_MAX_LEVEL));
@@ -581,27 +610,35 @@ pub fn project_city_monthly_change_with_effects(
     let net_gold = gross_gold - gold_cost;
     let net_food = gross_food - food_cost;
     let net_materials = gross_materials - materials_cost;
-    let food_after_income = city.food + net_food;
+    let food_after_income = city.food.saturating_add(net_food);
     let shortage_penalty = if food_after_income < 0 {
         food_after_income.abs() * 4
     } else {
         0
     };
-    let population_delta = (i64::from(city.population) * i64::from(i32::from(city.order) - 45)
-        / 10_000) as i32
-        + effects.population_growth
-        + net_food.max(0) / 4
-        - shortage_penalty;
-    let troop_delta = if effects.troop_recovery > 0
+    let natural_population_delta =
+        (i64::from(city.population) * i64::from(i32::from(city.order) - 45) / 10_000) as i32
+            + effects.population_growth
+            + net_food.max(0) / 4
+            - shortage_penalty;
+    let civilians_after_growth = (i64::from(city.population) + i64::from(natural_population_delta))
+        .clamp(0, i64::from(u32::MAX)) as u32;
+    let troop_delta = if !besieged
+        && effects.troop_recovery > 0
         && !city.troops.is_empty()
         && food_after_income > 0
     {
-        effects.troop_recovery + (city.population / 50_000) as i32 + i32::from(city.training) / 50
+        (effects.troop_recovery + (city.population / 50_000) as i32 + i32::from(city.training) / 50)
+            .min(city.recruitment_room_for_population(civilians_after_growth) as i32)
     } else {
         0
     };
-    let wounded_recovery = if !city.wounded_troops.is_empty() && food_after_income > 0 {
-        (30 + (city.population / 100_000) as i32 + effects.wounded_recovery).max(0)
+    let population_delta = natural_population_delta - troop_delta;
+    let wounded_recovery = if !besieged && !city.wounded_troops.is_empty() && food_after_income > 0
+    {
+        (30 + (city.population / 100_000) as i32 + effects.wounded_recovery)
+            .max(0)
+            .min(city.wounded_troops.total().min(i32::MAX as u32) as i32)
     } else {
         0
     };
@@ -627,6 +664,17 @@ pub fn project_city_monthly_change_with_effects(
         training_delta: effects.training,
         defense_delta: effects.defense,
     }
+}
+
+fn recruitment_room(population: u32, troops: TroopPool, wounded: TroopPool) -> u32 {
+    // Recruits leave the civilian population, so each needs its own place plus
+    // the five civilians who remain. Wounded soldiers already occupy a place.
+    population.saturating_sub(
+        troops
+            .total()
+            .saturating_add(wounded.total())
+            .saturating_mul(CIVILIANS_PER_GARRISON_SOLDIER),
+    ) / (CIVILIANS_PER_GARRISON_SOLDIER + 1)
 }
 
 pub trait CityStateView {

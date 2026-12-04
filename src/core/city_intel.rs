@@ -4,6 +4,7 @@ use bevy_egui::egui;
 use super::i18n::{Translator, args};
 use super::labels::facility_kind_label;
 use super::style::{war_danger, war_gold, war_success, war_text, war_text_muted};
+use super::ui_art::{self, UiIcon};
 
 const TILE_HEIGHT: f32 = 46.0;
 const COMPACT_TILE_HEIGHT: f32 = 42.0;
@@ -77,32 +78,24 @@ fn city_summary_metrics(ui: &mut egui::Ui, city: &City, t: &Translator) {
         ui,
         &[
             MetricTile::new(
-                egui_phosphor::regular::USERS,
+                UiIcon::Population,
                 t.text("resource-population"),
                 city.population,
             ),
             MetricTile::new(
-                egui_phosphor::regular::SWORD,
+                UiIcon::Troops,
                 t.text("resource-troops"),
                 city.troops.total(),
             ),
             MetricTile::new(
-                egui_phosphor::regular::SWORD,
+                UiIcon::Wounded,
                 t.text("resource-wounded"),
                 city.wounded_troops.total(),
             ),
+            MetricTile::new(UiIcon::Gold, t.text("resource-gold"), city.gold),
+            MetricTile::new(UiIcon::Food, t.text("resource-food"), city.food),
             MetricTile::new(
-                egui_phosphor::regular::COINS,
-                t.text("resource-gold"),
-                city.gold,
-            ),
-            MetricTile::new(
-                egui_phosphor::regular::BARN,
-                t.text("resource-food"),
-                city.food,
-            ),
-            MetricTile::new(
-                egui_phosphor::regular::STACK,
+                UiIcon::Materials,
                 t.text("resource-materials"),
                 city.materials,
             ),
@@ -128,33 +121,25 @@ pub(super) fn city_resource_intel(ui: &mut egui::Ui, city: &City, t: &Translator
         metric_tiles(
             ui,
             &[
+                MetricTile::new(UiIcon::Gold, t.text("resource-gold"), city.gold),
+                MetricTile::new(UiIcon::Food, t.text("resource-food"), city.food),
                 MetricTile::new(
-                    egui_phosphor::regular::COINS,
-                    t.text("resource-gold"),
-                    city.gold,
-                ),
-                MetricTile::new(
-                    egui_phosphor::regular::BARN,
-                    t.text("resource-food"),
-                    city.food,
-                ),
-                MetricTile::new(
-                    egui_phosphor::regular::STACK,
+                    UiIcon::Materials,
                     t.text("resource-materials"),
                     city.materials,
                 ),
                 MetricTile::new(
-                    egui_phosphor::regular::USERS,
+                    UiIcon::Population,
                     t.text("resource-population"),
                     city.population,
                 ),
                 MetricTile::new(
-                    egui_phosphor::regular::SWORD,
+                    UiIcon::Troops,
                     t.text("resource-troops"),
                     city.troops.total(),
                 ),
                 MetricTile::new(
-                    egui_phosphor::regular::SWORD,
+                    UiIcon::Wounded,
                     t.text("resource-wounded"),
                     city.wounded_troops.total(),
                 ),
@@ -172,7 +157,7 @@ pub(super) fn city_development_intel(ui: &mut egui::Ui, city: &City, t: &Transla
     intel_group(ui, &t.text("city-section-development"), |ui| {
         progress_metric(
             ui,
-            egui_phosphor::regular::PLANT,
+            UiIcon::Agriculture,
             t.text("development-focus-agriculture"),
             city.agriculture,
             DEVELOPMENT_MAX,
@@ -180,7 +165,7 @@ pub(super) fn city_development_intel(ui: &mut egui::Ui, city: &City, t: &Transla
         );
         progress_metric(
             ui,
-            egui_phosphor::regular::BANK,
+            UiIcon::Trade,
             t.text("development-focus-commerce"),
             city.commerce,
             DEVELOPMENT_MAX,
@@ -188,7 +173,7 @@ pub(super) fn city_development_intel(ui: &mut egui::Ui, city: &City, t: &Transla
         );
         progress_metric(
             ui,
-            egui_phosphor::regular::SHIELD,
+            UiIcon::Shield,
             t.text("development-focus-defense"),
             city.defense,
             DEVELOPMENT_MAX,
@@ -201,7 +186,7 @@ pub(super) fn city_stability_intel(ui: &mut egui::Ui, city: &City, t: &Translato
     intel_group(ui, &t.text("city-section-stability"), |ui| {
         progress_metric(
             ui,
-            egui_phosphor::regular::SWORD,
+            UiIcon::Train,
             t.text("city-training"),
             city.training,
             STABILITY_MAX,
@@ -209,7 +194,7 @@ pub(super) fn city_stability_intel(ui: &mut egui::Ui, city: &City, t: &Translato
         );
         progress_metric(
             ui,
-            egui_phosphor::regular::SCALES,
+            UiIcon::Law,
             t.text("development-focus-order"),
             city.order,
             STABILITY_MAX,
@@ -227,37 +212,34 @@ pub(super) fn city_monthly_trend_intel(
         trend_rows(
             ui,
             &[
+                TrendMetric::new(UiIcon::Gold, t.text("resource-gold"), projection.net_gold),
+                TrendMetric::new(UiIcon::Food, t.text("resource-food"), projection.net_food),
                 TrendMetric::new(
-                    egui_phosphor::regular::COINS,
-                    t.text("resource-gold"),
-                    projection.net_gold,
-                ),
-                TrendMetric::new(
-                    egui_phosphor::regular::BARN,
-                    t.text("resource-food"),
-                    projection.net_food,
-                ),
-                TrendMetric::new(
-                    egui_phosphor::regular::STACK,
+                    UiIcon::Materials,
                     t.text("resource-materials"),
                     projection.net_materials,
                 ),
                 TrendMetric::new(
-                    egui_phosphor::regular::USERS,
+                    UiIcon::Population,
                     t.text("resource-population"),
                     projection.population_delta,
                 ),
                 TrendMetric::new(
-                    egui_phosphor::regular::SWORD,
+                    UiIcon::Troops,
                     t.text("resource-troops"),
                     projection.troop_delta,
                 ),
                 TrendMetric::new(
-                    egui_phosphor::regular::SWORD,
+                    UiIcon::Wounded,
                     t.text("resource-wounded-recovery"),
                     projection.wounded_recovery,
                 ),
             ],
+        );
+        ui.label(
+            egui::RichText::new(t.text("city-manpower-hint"))
+                .small()
+                .color(war_text_muted()),
         );
     });
 }
@@ -277,7 +259,7 @@ fn header_band(ui: &mut egui::Ui, city: &City, faction_name: &str, t: &Translato
         .inner_margin(egui::Margin::symmetric(8, 7))
         .fill(egui::Color32::from_rgba_unmultiplied(44, 36, 25, 150))
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             egui::Color32::from_rgba_unmultiplied(174, 126, 63, 105),
         ))
         .corner_radius(4)
@@ -353,7 +335,10 @@ fn draw_metric_tile(ui: &mut egui::Ui, metric: &MetricTile, size: egui::Vec2, co
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(120, 86, 46, 95)),
+        egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(120, 86, 46, 95),
+        ),
         egui::StrokeKind::Inside,
     );
 
@@ -361,17 +346,20 @@ fn draw_metric_tile(ui: &mut egui::Ui, metric: &MetricTile, size: egui::Vec2, co
         rect.left() + 7.0,
         rect.top() + if compact { 6.0 } else { 7.0 },
     );
-    painter.text(
-        icon_pos,
-        egui::Align2::LEFT_TOP,
-        metric.icon,
-        egui::FontId::proportional(if compact { 15.0 } else { 16.0 }),
-        war_gold(),
-    );
+    let icon_rect = egui::Rect::from_min_size(icon_pos, egui::Vec2::splat(20.0));
+    if !ui_art::paint_icon(painter, icon_rect, metric.icon, egui::Color32::WHITE) {
+        painter.text(
+            icon_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            resource_icon_fallback(metric.icon),
+            egui::FontId::proportional(if compact { 15.0 } else { 16.0 }),
+            war_gold(),
+        );
+    }
 
     painter.text(
         egui::pos2(
-            rect.left() + 28.0,
+            rect.left() + 32.0,
             rect.top() + if compact { 5.0 } else { 6.0 },
         ),
         egui::Align2::LEFT_TOP,
@@ -397,7 +385,7 @@ fn draw_metric_tile(ui: &mut egui::Ui, metric: &MetricTile, size: egui::Vec2, co
 
 fn progress_metric(
     ui: &mut egui::Ui,
-    icon: &'static str,
+    icon: UiIcon,
     label: String,
     value: impl Into<i32>,
     max: f32,
@@ -406,7 +394,7 @@ fn progress_metric(
     let value = value.into();
     ui.horizontal(|ui| {
         ui.set_height(22.0);
-        ui.label(egui::RichText::new(icon).size(15.0).color(war_gold()));
+        ui_art::icon(ui, icon, 20.0);
         ui.add_sized(
             egui::vec2(36.0, 18.0),
             egui::Label::new(egui::RichText::new(label).color(war_text_muted())),
@@ -449,11 +437,7 @@ fn trend_metric(ui: &mut egui::Ui, metric: &TrendMetric) {
         } else {
             egui_phosphor::regular::TREND_UP
         };
-        ui.label(
-            egui::RichText::new(metric.icon)
-                .size(14.0)
-                .color(war_gold()),
-        );
+        ui_art::icon(ui, metric.icon, 20.0);
         ui.add_sized(
             egui::vec2(34.0, 18.0),
             egui::Label::new(egui::RichText::new(&metric.label).color(war_text_muted())),
@@ -520,13 +504,13 @@ fn troop_pool_summary(city: &City, t: &Translator) -> String {
 }
 
 struct MetricTile {
-    icon: &'static str,
+    icon: UiIcon,
     label: String,
     value: i64,
 }
 
 impl MetricTile {
-    fn new(icon: &'static str, label: String, value: impl Into<i64>) -> Self {
+    fn new(icon: UiIcon, label: String, value: impl Into<i64>) -> Self {
         Self {
             icon,
             label,
@@ -536,13 +520,24 @@ impl MetricTile {
 }
 
 struct TrendMetric {
-    icon: &'static str,
+    icon: UiIcon,
     label: String,
     delta: i32,
 }
 
 impl TrendMetric {
-    fn new(icon: &'static str, label: String, delta: i32) -> Self {
+    fn new(icon: UiIcon, label: String, delta: i32) -> Self {
         Self { icon, label, delta }
+    }
+}
+
+fn resource_icon_fallback(icon: UiIcon) -> &'static str {
+    match icon {
+        UiIcon::Gold => egui_phosphor::regular::COINS,
+        UiIcon::Food => egui_phosphor::regular::BARN,
+        UiIcon::Materials => egui_phosphor::regular::STACK,
+        UiIcon::Population => egui_phosphor::regular::USERS,
+        UiIcon::Wounded => egui_phosphor::regular::FIRST_AID,
+        _ => egui_phosphor::regular::SWORD,
     }
 }

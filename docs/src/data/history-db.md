@@ -20,10 +20,10 @@
 
 ### 数据库文件位置
 
-运行时数据库默认位于 `ProjectDirs::data_local_dir()/database.sqlite`，不在仓库中追踪。通过辅助二进制重建：
+运行时数据库默认位于 `ProjectDirs::data_local_dir()/database.sqlite`，不在仓库中追踪。正常启动自动创建并前向迁移。开发时可通过辅助二进制在新路径生成独立目录：
 
 ```bash
-cargo run --bin build_history_db
+cargo run --bin build_history_db -- target/history-development.sqlite
 ```
 
 ### 迁移策略
@@ -35,14 +35,14 @@ cargo run --bin build_history_db
 - 游戏启动时自动执行未应用的迁移
 - 迁移记录使用 SQLx 的 `_sqlx_migrations` 表
 
-当前武将目录固定为 420 名命名人物，男 350、女 70。扩充数据通过 `003_expand_officer_catalog.sql` 增加扩充人物，并删除匿名低质量补充人物。女性人物可以使用稳定通称（夫人、皇后、太后、大乔、小乔等），但不收录无法作为展示名的“某从兄”“某妻”“无名氏”占位描述。
+当前武将目录有 474 名人物，按剧本年月分阶段登场。迁移 003 将目录扩充至 420 人，后续迁移补充人物并校订年代。迁移 066 补入何太后与孙和张妃。迁移 069 合并汉灵帝朝郎中张钧的两条人物记录，校定他在 184 年四月去世。女性人物可使用夫人、皇后、太后、大乔、小乔等稳定通称。辅助工具默认保护已有文件，`--force` 用于重建指定的开发资料库，运行库在游戏启动时迁移。
 
 ## 武将标签
 
 武将标签是规范化关系数据，不再存储在 `officers.tags` 文本列中：
 
 - `officer_tag_definitions` 定义标签 ID、分类、中英文显示名和排序。
-- `officer_tag_aliases` 保存旧标签到规范标签的映射，用于迁移和旧存档兼容。
+- `officer_tag_aliases` 保存旧标签到规范标签的映射，用于历史数据迁移与资料编辑。
 - `officer_tags` 保存武将与规范标签的多对多关系。
 
 标签 ID 使用稳定 ASCII 命名，例如 `role:general`、`affiliation:shu_han`、`source:ctk_import`、`batch:expansion_003`、`basis:history`。性别不是标签，继续由 `officers.gender` 表示。
@@ -70,7 +70,7 @@ pub trait HistoricalCatalog:
 
 ```rust
 pub enum LifeEventKind {
-    Appear,            // 武将登场（可被招募）
+    Appear,            // 武将登场或暂离后返回
     ServeFaction,      // 加入势力
     MoveToCity,        // 移动到城池
     BecomeUnavailable, // 变得不可用
@@ -79,6 +79,12 @@ pub enum LifeEventKind {
 ```
 
 生命事件在每月结算末尾应用（`apply_due_life_events`），已应用的事件 ID 记入 `GameState.applied_event_ids` 防止重复。
+
+战役中的登场履历可加入新人物，也可让暂离名册的人物复出。人物已在任、在野或幼年时，登场履历只登记为已处理，保留其归属、驻地和在途军令。新开剧本按开局年月回放历史履历，生成该剧本的名册和驻地。
+
+战役中的历史调任要求人物已经驻城，起讫城池均由其现属势力控制，且两城均未被围。改仕、在途或执行登用任务等情况会让当期调任跳过，当期照常登记为已处理。成功调任会解除原城太守任命，并将新驻地写入玩家的事件记录。跨势力履历使用归属变更，吴亡等条件达到之后才执行相应的变更。
+
+归附履历可用 `requires_target_city_control` 指定战役条件。到了排期后，事件会继续等待接收势力控制指定城池，触发时用本局的实际年月记入战报。武将已通过其他途径为该势力任事时，履历登记为已处理，保留武将的驻地。黄忠的长沙归附使用此条件。220 年剧本从荆州易手后的名册开局，黄忠已随刘备入蜀并驻梓潼。
 
 ## 数据来源与授权
 

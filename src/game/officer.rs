@@ -1,4 +1,5 @@
 use super::city::SourceConfidence;
+use super::equipment::EquipmentKind;
 use super::ids::{CityId, FactionId, OfficerId, OfficialPostId};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -538,14 +539,13 @@ pub struct OfficerProfile {
     pub native_place: Option<String>,
     pub birth_year: Option<i32>,
     pub death_year: Option<i32>,
-    #[serde(default)]
+    pub birth_year_estimated: bool,
+    pub death_year_estimated: bool,
     pub gender: OfficerGender,
     pub stats: OfficerStats,
     pub tags: Vec<String>,
     pub confidence: SourceConfidence,
-    #[serde(default)]
     pub biography: String,
-    #[serde(default)]
     pub relationships: Vec<OfficerRelationship>,
     pub notes: String,
 }
@@ -557,6 +557,8 @@ pub struct OfficerProfileUpdate {
     pub native_place: Option<String>,
     pub birth_year: Option<i32>,
     pub death_year: Option<i32>,
+    pub birth_year_estimated: bool,
+    pub death_year_estimated: bool,
     pub gender: OfficerGender,
     pub stats: OfficerStats,
     pub tags: Vec<String>,
@@ -573,6 +575,8 @@ impl OfficerProfileUpdate {
             native_place: profile.native_place.clone(),
             birth_year: profile.birth_year,
             death_year: profile.death_year,
+            birth_year_estimated: profile.birth_year_estimated,
+            death_year_estimated: profile.death_year_estimated,
             gender: profile.gender.clone(),
             stats: profile.stats,
             tags: profile.tags.clone(),
@@ -637,15 +641,50 @@ pub struct Officer {
     pub office_id: Option<OfficialPostId>,
     pub stats: OfficerStats,
     pub loyalty: u8,
-    #[serde(default)]
+    pub study_bonus: OfficerStats,
+    pub equipment: Option<EquipmentKind>,
     pub birth_year: i32,
-    #[serde(default)]
     pub gender: OfficerGender,
     pub status: OfficerStatus,
     pub profile: Option<OfficerProfile>,
 }
 
 impl Officer {
+    pub fn age_is_estimated(&self) -> bool {
+        self.profile
+            .as_ref()
+            .is_none_or(|profile| profile.birth_year.is_none() || profile.birth_year_estimated)
+    }
+
+    pub fn effective_stats(&self) -> OfficerStats {
+        let stats = self.unassisted_stats();
+        let Some(equipment) = self.equipment else {
+            return stats;
+        };
+        let bonus = equipment.stat_bonus();
+        OfficerStats {
+            leadership: stats.leadership.saturating_add(bonus.leadership).min(100),
+            strength: stats.strength.saturating_add(bonus.strength).min(100),
+            intelligence: stats
+                .intelligence
+                .saturating_add(bonus.intelligence)
+                .min(100),
+            politics: stats.politics.saturating_add(bonus.politics).min(100),
+            charm: stats.charm.saturating_add(bonus.charm).min(100),
+        }
+    }
+
+    pub fn unassisted_stats(&self) -> OfficerStats {
+        use super::study::learned_stat;
+        OfficerStats {
+            leadership: learned_stat(self.stats.leadership, self.study_bonus.leadership),
+            strength: learned_stat(self.stats.strength, self.study_bonus.strength),
+            intelligence: learned_stat(self.stats.intelligence, self.study_bonus.intelligence),
+            politics: learned_stat(self.stats.politics, self.study_bonus.politics),
+            charm: learned_stat(self.stats.charm, self.study_bonus.charm),
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.status == OfficerStatus::Active
     }
@@ -659,7 +698,7 @@ impl Officer {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OfficerStats {
     pub leadership: u8,
     pub strength: u8,
@@ -700,23 +739,23 @@ impl OfficerAbilityView for OfficerStats {
 
 impl OfficerAbilityView for Officer {
     fn leadership(&self) -> u8 {
-        self.stats.leadership
+        self.effective_stats().leadership
     }
 
     fn strength(&self) -> u8 {
-        self.stats.strength
+        self.effective_stats().strength
     }
 
     fn intelligence(&self) -> u8 {
-        self.stats.intelligence
+        self.effective_stats().intelligence
     }
 
     fn politics(&self) -> u8 {
-        self.stats.politics
+        self.effective_stats().politics
     }
 
     fn charm(&self) -> u8 {
-        self.stats.charm
+        self.effective_stats().charm
     }
 }
 
@@ -726,5 +765,4 @@ pub trait OfficerCatalog {
     fn officer_profiles(&self) -> Result<Vec<OfficerProfile>, Self::Error>;
     fn officer_profile(&self, officer_id: &str) -> Result<Option<OfficerProfile>, Self::Error>;
     fn officer_tag_definitions(&self) -> Result<Vec<OfficerTagDefinition>, Self::Error>;
-    fn officer_tag_aliases(&self) -> Result<Vec<(String, OfficerTagId)>, Self::Error>;
 }

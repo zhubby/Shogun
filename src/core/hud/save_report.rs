@@ -2,11 +2,16 @@ use crate::game::*;
 use bevy_egui::egui;
 use std::collections::BTreeSet;
 
-use super::super::actions::{enter_game, refresh_saves};
+use super::super::actions::{load_manual_save, refresh_saves};
 use super::super::i18n::{Translator, args};
 use super::super::state::GameUiState;
-use super::super::style::{collapse_icon_button, war_gold, war_panel_frame, war_text, war_warning};
+use super::super::style::{
+    collapse_icon_button, war_gold, war_panel_frame, war_text, war_text_muted, war_warning,
+};
 use super::super::{HUD_MARGIN, HUD_TOP_HEIGHT, HUD_TOP_OFFSET};
+
+const DEFAULT_SAVE_SLOT_IDS: [&str; 5] = ["slot1", "slot2", "slot3", "slot4", "slot5"];
+
 pub(super) fn save_hud(
     ctx: &egui::Context,
     ui_state: &mut GameUiState,
@@ -44,12 +49,13 @@ pub(super) fn report_hud(
     t: &Translator,
     screen: egui::Rect,
 ) {
-    let width = screen.width() * 0.5;
+    let width = (screen.width() * 0.34).clamp(240.0, 420.0);
+    let latest = ui_state.game.as_ref().and_then(|game| game.reports.last());
     egui::Area::new(egui::Id::new("hud_report_panel"))
         .order(egui::Order::Foreground)
         .anchor(
             egui::Align2::LEFT_BOTTOM,
-            egui::vec2(HUD_MARGIN, -HUD_MARGIN),
+            egui::vec2(HUD_MARGIN, -HUD_MARGIN - 64.0),
         )
         .show(ctx, |ui| {
             war_panel_frame().show(ui, |ui| {
@@ -64,22 +70,45 @@ pub(super) fn report_hud(
                 });
                 if ui_state.reports_open {
                     ui.separator();
-                    report_panel(ui, ui_state, t, screen);
-                } else if !ui_state.message.is_empty() {
-                    ui.label(&ui_state.message);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(report) = latest {
+                            ui.colored_label(war_text_muted(), report_date(report, t));
+                            if ui.button(t.text("turn-summary-open-report")).clicked() {
+                                ui_state.report_archive = Some(Default::default());
+                            }
+                        } else {
+                            ui.colored_label(war_text_muted(), t.text("report-empty"));
+                        }
+                    });
+                }
+                if !ui_state.message.is_empty() {
+                    ui.colored_label(war_gold(), &ui_state.message);
                 }
             });
         });
 }
 
 pub(super) fn save_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &Translator) {
+    ui.colored_label(war_text_muted(), t.text("load-game-safety-hint"));
     ui.horizontal(|ui| {
         ui.label(t.text("save-slot"));
+        let mut slot_ids: BTreeSet<_> = DEFAULT_SAVE_SLOT_IDS
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        slot_ids.extend(
+            ui_state
+                .save_slots
+                .iter()
+                .map(|entry| entry.slot_id.clone()),
+        );
+        slot_ids.insert(ui_state.save_slot_id.clone());
         egui::ComboBox::from_id_salt("save_slot_combo")
-            .selected_text(&ui_state.save_slot_id)
+            .selected_text(save_slot_label(&ui_state.save_slot_id, t))
             .show_ui(ui, |ui| {
-                for slot_id in ["slot1", "slot2", "slot3", "slot4", "slot5"] {
-                    ui.selectable_value(&mut ui_state.save_slot_id, slot_id.to_string(), slot_id);
+                for slot_id in slot_ids {
+                    let label = save_slot_label(&slot_id, t);
+                    ui.selectable_value(&mut ui_state.save_slot_id, slot_id, label);
                 }
             });
     });
@@ -91,110 +120,83 @@ pub(super) fn save_controls(ui: &mut egui::Ui, ui_state: &mut GameUiState, t: &T
         if ui.button(t.text("common-save")).clicked()
             && let Some(game) = &ui_state.game
         {
-            match ui_state.save_manager.save_slot(
+            match ui_state.save_manager.save_slot_with_report(
                 &ui_state.save_slot_id,
                 &ui_state.save_display_name,
                 game,
             ) {
-                Ok(meta) => {
+                Ok(saved) => {
                     refresh_saves(ui_state);
-                    ui_state.message =
-                        t.text_args("message-save-saved", &args([("name", meta.display_name)]));
+                    ui_state.message = t.text_args(
+                        "message-save-saved",
+                        &args([("name", saved.meta.display_name)]),
+                    );
+                    if let Some(error) = saved.directory_warning {
+                        ui_state.message.push('\n');
+                        ui_state.message.push_str(
+                            &t.text_args("message-save-index-warning", &args([("error", error)])),
+                        );
+                    }
                 }
                 Err(error) => ui_state.message = error.to_string(),
             }
         }
         if ui.button(t.text("save-load-current-slot")).clicked() {
-            match ui_state.save_manager.load_slot(&ui_state.save_slot_id) {
-                Ok(game) => {
-                    enter_game(ui_state, game, t.text("message-save-loaded-current"));
-                }
-                Err(error) => {
-                    let slot_id = ui_state.save_slot_id.clone();
-                    let _ = ui_state.save_manager.delete_slot(&slot_id);
-                    refresh_saves(ui_state);
-                    ui_state.message = t.text_args(
-                        "message-save-invalid-discarded",
-                        &args([("error", error.to_string())]),
-                    );
-                }
-            }
+            let slot_id = ui_state.save_slot_id.clone();
+            load_manual_save(ui_state, &slot_id, false, t);
         }
     });
+    if let Some(entry) = ui_state
+        .save_slots
+        .iter()
+        .find(|entry| entry.slot_id == ui_state.save_slot_id)
+        .cloned()
+    {
+        super::super::menu::save_entry_status(ui, &entry, t);
+        if entry.backup_meta.is_some() && ui.button(t.text("load-game-load-backup")).clicked() {
+            load_manual_save(ui_state, &entry.slot_id, true, t);
+        }
+    }
     if !ui_state.message.is_empty() {
         ui.label(&ui_state.message);
     }
 }
 
-pub(super) fn report_panel(
-    ui: &mut egui::Ui,
-    ui_state: &mut GameUiState,
-    t: &Translator,
-    screen: egui::Rect,
-) {
-    let Some(game) = &ui_state.game else {
-        return;
+fn save_slot_label(slot_id: &str, t: &Translator) -> String {
+    let Some(position) = DEFAULT_SAVE_SLOT_IDS.iter().position(|id| *id == slot_id) else {
+        return slot_id.to_string();
     };
-    let report_count = game.reports.len();
-    let visible_start = report_count.saturating_sub(12);
-    let report_height = (screen.height() * 0.32).clamp(220.0, 340.0);
-    ui.set_min_height(report_height);
-    egui::ScrollArea::vertical()
-        .id_salt("turn_report_scroll")
-        .max_height(report_height)
-        .min_scrolled_height(report_height)
-        .stick_to_bottom(true)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if !ui_state.message.is_empty() {
-                ui.colored_label(war_gold(), &ui_state.message);
-                ui.separator();
-            }
-            if game.reports.is_empty() {
-                ui.label(t.text("report-empty"));
-            }
-            let highlight_entities = report_highlight_entities(game);
-            for report in game.reports.iter().skip(visible_start) {
-                ui.label(t.text_args(
-                    "report-turn-heading",
-                    &args([
-                        ("year", report.year.to_string()),
-                        ("month", report.month.to_string()),
-                        ("turn", report.turn.to_string()),
-                    ]),
-                ));
-                for entry in &report.entries {
-                    match entry.severity {
-                        ReportSeverity::Info => {
-                            highlighted_report_label(
-                                ui,
-                                &format!("· {}", entry.message),
-                                &highlight_entities,
-                                war_text(),
-                            );
-                        }
-                        ReportSeverity::Warning => {
-                            highlighted_report_label(
-                                ui,
-                                &format!("! {}", entry.message),
-                                &highlight_entities,
-                                war_warning(),
-                            );
-                        }
-                    }
-                }
-                ui.separator();
-            }
-        });
+    t.text_args(
+        "save-numbered-slot",
+        &args([("number", (position + 1).to_string())]),
+    )
 }
 
-pub(in crate::core::hud) fn highlighted_report_label(
+pub(super) fn report_date(report: &TurnReport, t: &Translator) -> String {
+    t.text_args(
+        "report-turn-heading",
+        &args([
+            ("year", report.year.to_string()),
+            ("month", report.month.to_string()),
+            ("turn", report.turn.to_string()),
+        ]),
+    )
+}
+
+pub(super) fn report_entry_label(
     ui: &mut egui::Ui,
-    text: &str,
+    entry: &ReportEntry,
     entities: &[ReportHighlightEntity],
-    base_color: egui::Color32,
 ) {
-    ui.label(highlighted_report_job(text, entities, base_color));
+    let (prefix, color) = match entry.severity {
+        ReportSeverity::Info => ("·", war_text()),
+        ReportSeverity::Warning => ("!", war_warning()),
+    };
+    ui.label(highlighted_report_job(
+        &format!("{prefix} {}", entry.message),
+        entities,
+        color,
+    ));
 }
 
 fn highlighted_report_job(

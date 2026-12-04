@@ -17,7 +17,15 @@ fn packaging_assets_reference_platform_icons() {
 
     let windows_icon = fs::read("packaging/windows/Shogun.ico").unwrap();
     assert_eq!(&windows_icon[0..4], &[0, 0, 1, 0]);
-    assert_eq!(u16::from_le_bytes([windows_icon[4], windows_icon[5]]), 4);
+    let entry_count = usize::from(u16::from_le_bytes([windows_icon[4], windows_icon[5]]));
+    let (entries, _) = windows_icon[6..6 + 16 * entry_count].as_chunks::<16>();
+    for size in [16, 32, 48, 0] {
+        assert!(
+            entries.iter().any(|entry| entry[0..2] == [size, size]),
+            "missing Windows icon size {}",
+            if size == 0 { 256 } else { u16::from(size) }
+        );
+    }
 
     let desktop = fs::read_to_string("packaging/linux/io.github.zhubby.Shogun.desktop").unwrap();
     assert!(desktop.contains("Exec=shogun"));

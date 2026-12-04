@@ -1,8 +1,9 @@
 [package]
 name = "shogun"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "A turn-based Three Kingdoms strategy game built with Bevy and egui, featuring SQLite-backed historical data, rule-based AI, and bilingual UI"
+rust-version = "1.91.1"
+description = "以 Bevy 和 egui 构建的中文三国回合策略游戏，采用 SQLite 历史资料库与规则 AI"
 license = "MIT"
 readme = "README.md"
 keywords = ["game", "strategy", "three-kingdoms", "bevy", "turn-based"]
@@ -22,7 +23,7 @@ futures-util = "0.3"
 i18n-embed = { version = "0.15", features = ["fluent-system", "desktop-requester"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }
 rodio = { version = "0.20.1", default-features = false, features = ["mp3"] }
-rust-embed = "8.11.0"
+rust-embed = { version = "8.11.0", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8.6", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite"] }
@@ -36,3 +37,7 @@ tempfile = "3"
 
 [build-dependencies]
 vergen-gitcl = "10.0.0-beta.8"
+
+[patch.crates-io]
+# Keep the pinned windowing API and fix disappearing Windows monitors locally.
+winit = { path = "vendor/winit" }

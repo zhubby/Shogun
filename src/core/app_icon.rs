@@ -7,7 +7,10 @@ use bevy::{
     render::render_resource::TextureFormat,
 };
 #[cfg(not(target_os = "macos"))]
-use bevy::{log::warn, prelude::MessageReader, window::WindowCreated, winit::WINIT_WINDOWS};
+use bevy::{
+    ecs::system::NonSendMarker, log::warn, prelude::MessageReader, window::WindowCreated,
+    winit::WINIT_WINDOWS,
+};
 #[cfg(not(target_os = "macos"))]
 use std::sync::OnceLock;
 #[cfg(not(target_os = "macos"))]
@@ -94,7 +97,7 @@ fn rgba16_to_rgba8(bytes: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     let mut rgba = Vec::with_capacity(bytes.len() / 2);
-    for channel in bytes.chunks_exact(2) {
+    for channel in bytes.as_chunks::<2>().0 {
         let value = u16::from_le_bytes([channel[0], channel[1]]);
         rgba.push((value / 257) as u8);
     }
@@ -102,7 +105,11 @@ fn rgba16_to_rgba8(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn set_window_icon_on_created(mut window_created: MessageReader<WindowCreated>) {
+fn set_window_icon_on_created(
+    mut window_created: MessageReader<WindowCreated>,
+    _main_thread: NonSendMarker,
+) {
+    // WINIT_WINDOWS is thread-local; worker threads see an empty registry.
     for event in window_created.read() {
         let icon = match runtime_icon() {
             Ok(icon) => icon,
@@ -141,6 +148,22 @@ fn runtime_icon() -> Result<Icon, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn window_icon_system_runs_only_on_main_thread() {
+        use bevy::ecs::{
+            message::Messages,
+            system::{IntoSystem, System},
+            world::World,
+        };
+
+        let mut world = World::new();
+        world.init_resource::<Messages<WindowCreated>>();
+        let mut system = IntoSystem::into_system(set_window_icon_on_created);
+        system.initialize(&mut world);
+        assert!(!system.is_send());
+    }
 
     #[test]
     fn linux_icon_source_decodes_to_rgba8() {

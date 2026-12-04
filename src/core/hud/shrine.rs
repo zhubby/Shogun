@@ -4,6 +4,7 @@ use egui_extras::{Size, StripBuilder};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::i18n::{Translator, args};
+use super::super::labels::officer_age_label;
 use super::super::state::{GameUiState, ShrineTab};
 use super::super::style::{
     modal_title_bar, square_icon_button, war_border, war_danger, war_gold, war_panel_frame,
@@ -578,7 +579,7 @@ fn shrine_legend_item(ui: &mut egui::Ui, color: egui::Color32, label: String) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 10.0), egui::Sense::hover());
     ui.painter().line_segment(
         [rect.left_center(), rect.right_center()],
-        egui::Stroke::new(2.0, color),
+        egui::Stroke::new(2.0_f32, color),
     );
     ui.label(egui::RichText::new(label).color(war_text_muted()));
 }
@@ -589,7 +590,7 @@ fn shrine_badge(ui: &mut egui::Ui, icon: &str, label: String, color: egui::Color
         .inner_margin(egui::Margin::symmetric(6, 3))
         .fill(fill)
         .stroke(egui::Stroke::new(
-            1.0,
+            1.0_f32,
             egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 130),
         ))
         .corner_radius(4)
@@ -980,7 +981,7 @@ fn shrine_kinship_graph_view(
         rect.shrink(1.0),
         5.0,
         egui::Stroke::new(
-            1.0,
+            1.0_f32,
             egui::Color32::from_rgba_unmultiplied(138, 101, 58, 110),
         ),
         egui::StrokeKind::Inside,
@@ -1036,7 +1037,7 @@ fn shrine_kinship_graph_view(
         let stroke_width = if edge.kind == ShrineKinshipEdgeKind::WeakParentChild {
             1.0
         } else {
-            2.0
+            2.0_f32
         };
         painter.line_segment([*from, *to], egui::Stroke::new(stroke_width, color));
         let label = match edge.kind {
@@ -1098,7 +1099,7 @@ fn draw_shrine_kinship_node(
     painter.rect_stroke(
         rect,
         5.0,
-        egui::Stroke::new(1.4, stroke_color),
+        egui::Stroke::new(1.4_f32, stroke_color),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -1143,7 +1144,7 @@ fn shrine_officer_tooltip(
         &args([
             ("name", officer.name.clone()),
             ("role", role),
-            ("age", officer.age_at(game.year).to_string()),
+            ("age", officer_age_label(officer, game.year, t)),
             ("status", officer_status_label(&officer.status, t)),
             ("loyalty", officer.loyalty.to_string()),
         ]),
@@ -1374,7 +1375,7 @@ fn shrine_child_card(
                         egui_phosphor::regular::CLOCK,
                         t.text_args(
                             "shrine-chip-age",
-                            &args([("age", child.age_at(game.year).to_string())]),
+                            &args([("age", officer_age_label(child, game.year, t))]),
                         ),
                         egui::Color32::from_rgb(120, 178, 211),
                     );
@@ -1430,7 +1431,7 @@ fn shrine_heir_candidate_row(
                         egui_phosphor::regular::CLOCK,
                         t.text_args(
                             "shrine-chip-age",
-                            &args([("age", officer.age_at(game.year).to_string())]),
+                            &args([("age", officer_age_label(officer, game.year, t))]),
                         ),
                         egui::Color32::from_rgb(120, 178, 211),
                     );
@@ -1485,7 +1486,7 @@ fn shrine_selectable_officer_card(
         egui_phosphor::regular::CLOCK,
         t.text_args(
             "shrine-chip-age",
-            &args([("age", officer.age_at(game.year).to_string())]),
+            &args([("age", officer_age_label(officer, game.year, t))]),
         ),
         egui_phosphor::regular::MEDAL,
         t.text_args(

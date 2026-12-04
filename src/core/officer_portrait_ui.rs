@@ -20,7 +20,7 @@ pub(super) fn paint_officer_portrait_preview(
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, war_border()),
+        egui::Stroke::new(1.0_f32, war_border()),
         egui::StrokeKind::Inside,
     );
 

@@ -29,13 +29,9 @@ impl TechnologyBranch {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FactionTechnologyState {
-    #[serde(default)]
     pub active: Option<TechnologyId>,
-    #[serde(default)]
     pub progress: BTreeMap<TechnologyId, u8>,
-    #[serde(default)]
     pub funded: BTreeSet<TechnologyId>,
-    #[serde(default)]
     pub completed: BTreeSet<TechnologyId>,
 }
 
@@ -278,7 +274,16 @@ pub fn faction_total_gold(state: &GameState, faction_id: &str) -> i32 {
         .values()
         .filter(|city| city.faction_id == faction_id)
         .map(|city| city.gold.max(0))
-        .sum()
+        .fold(0, i32::saturating_add)
+}
+
+pub fn faction_available_gold(state: &GameState, faction_id: &str) -> i32 {
+    state
+        .cities_for_faction(faction_id)
+        .into_iter()
+        .filter_map(|city| super::commands::available_city_resources(state, &city.id).ok())
+        .map(|resources| resources.gold)
+        .fold(0, i32::saturating_add)
 }
 
 pub fn effective_technology_cost(
@@ -331,7 +336,7 @@ pub fn start_research(
 
     if !already_funded {
         let cost = effective_technology_cost(state, faction_id, id)?;
-        let available = faction_total_gold(state, faction_id);
+        let available = faction_available_gold(state, faction_id);
         if available < cost {
             return Err(TechnologyError::InsufficientGold {
                 required: cost,
@@ -417,7 +422,7 @@ pub fn choose_ai_research(state: &GameState, faction_id: &str) -> Option<Technol
             can_research(state, faction_id, &spec.id).is_ok()
                 && (faction_state.is_some_and(|state| state.funded.contains(&spec.id))
                     || effective_technology_cost(state, faction_id, &spec.id)
-                        .is_ok_and(|cost| faction_total_gold(state, faction_id) >= cost))
+                        .is_ok_and(|cost| faction_available_gold(state, faction_id) >= cost))
         })
         .map(|spec| spec.id.clone())
 }
@@ -473,7 +478,11 @@ fn deduct_faction_gold(state: &mut GameState, faction_id: &str, mut amount: i32)
         .cities
         .values()
         .filter(|city| city.faction_id == faction_id && city.gold > 0)
-        .map(|city| (city.id.clone(), city.gold))
+        .filter_map(|city| {
+            super::commands::available_city_resources(state, &city.id)
+                .ok()
+                .map(|resources| (city.id.clone(), resources.gold))
+        })
         .collect();
     city_ids.sort_by(|(left_id, left_gold), (right_id, right_gold)| {
         right_gold
@@ -481,14 +490,14 @@ fn deduct_faction_gold(state: &mut GameState, faction_id: &str, mut amount: i32)
             .then_with(|| left_id.cmp(right_id))
     });
 
-    for (city_id, _) in city_ids {
+    for (city_id, available) in city_ids {
         if amount <= 0 {
             break;
         }
         let Some(city) = state.cities.get_mut(&city_id) else {
             continue;
         };
-        let paid = city.gold.min(amount);
+        let paid = city.gold.min(available).min(amount);
         city.gold -= paid;
         amount -= paid;
     }

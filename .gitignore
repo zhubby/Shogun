@@ -1,4 +1,5 @@
 /target/
+/vendor/winit/target/
 /dist/
 .shogun_saves/
 .shogun_data/

@@ -1,59 +1,55 @@
 use super::city::{City, FacilityKind, facility_kind_name};
+use super::equipment::{EquipmentAction, EquipmentKind};
 use super::events::GameEvent;
 use super::ids::{CityId, FactionId, OfficerId};
+use super::items::{ItemAction, ItemKind};
 use super::officer::{Officer, OfficerTagDefinition};
+use super::stock::StockCargo;
+use super::study::StudyFocus;
 use super::technology::{FactionTechnologyState, TechnologyCatalog};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SAVE_VERSION: u32 = 8;
+pub const SAVE_VERSION: u32 = 15;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScenarioBriefing {
+    pub background_zh: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GameState {
     pub version: u32,
     pub scenario_id: String,
     pub scenario_name: String,
-    #[serde(default)]
     pub scenario_era_name: String,
+    pub scenario_briefing: ScenarioBriefing,
     pub year: i32,
     pub month: u8,
     pub turn: u32,
     pub player_faction_id: FactionId,
     pub factions: BTreeMap<FactionId, Faction>,
     pub cities: BTreeMap<CityId, City>,
+    pub city_items: BTreeMap<CityId, BTreeMap<ItemKind, u32>>,
+    pub city_equipment: BTreeMap<CityId, BTreeMap<EquipmentKind, u32>>,
     pub officers: BTreeMap<OfficerId, Officer>,
-    #[serde(default)]
     pub officer_tag_definitions: Vec<OfficerTagDefinition>,
-    #[serde(default)]
-    pub officer_tag_aliases: BTreeMap<String, String>,
     pub roads: Vec<Road>,
     pub diplomacy: BTreeMap<String, DiplomaticRelation>,
-    #[serde(default)]
     pub pending_diplomacy: Vec<DiplomacyOrder>,
     pub pending_commands: Vec<Command>,
-    #[serde(default)]
     pub army_movements: Vec<ArmyMovement>,
-    #[serde(default)]
     pub technologies: BTreeMap<FactionId, FactionTechnologyState>,
-    #[serde(skip, default)]
+    #[serde(skip)]
     pub technology_catalog: TechnologyCatalog,
-    #[serde(default)]
     pub events: Vec<GameEvent>,
-    #[serde(default)]
     pub next_event_sequence: u64,
-    #[serde(default)]
     pub dynamic_event_cooldowns: BTreeMap<String, u32>,
-    #[serde(default)]
     pub marriages: Vec<Marriage>,
-    #[serde(default)]
     pub family_relationships: Vec<FamilyRelationship>,
-    #[serde(default)]
     pub next_generated_officer_sequence: u64,
-    #[serde(default)]
     pub last_lifecycle_year: Option<i32>,
-    #[serde(default)]
     pub officer_recruitments: Vec<OfficerRecruitmentTask>,
-    #[serde(default)]
     pub next_officer_recruitment_sequence: u64,
     pub applied_event_ids: BTreeSet<String>,
     pub reports: Vec<TurnReport>,
@@ -61,20 +57,28 @@ pub struct GameState {
 }
 
 impl GameState {
+    pub fn equipment_count(&self, city_id: &str, equipment: EquipmentKind) -> u32 {
+        self.city_equipment
+            .get(city_id)
+            .and_then(|stock| stock.get(&equipment))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn item_count(&self, city_id: &str, item: ItemKind) -> u32 {
+        self.city_items
+            .get(city_id)
+            .and_then(|inventory| inventory.get(&item))
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn scenario_title(&self) -> String {
-        if self.scenario_era_name.trim().is_empty() {
-            scenario_title_from_legacy_name(&self.scenario_name)
-        } else {
-            self.scenario_name.trim().to_string()
-        }
+        self.scenario_name.trim().to_string()
     }
 
     pub fn scenario_full_name(&self) -> String {
-        if self.scenario_era_name.trim().is_empty() {
-            self.scenario_name.trim().to_string()
-        } else {
-            scenario_full_name(&self.scenario_era_name, &self.scenario_name)
-        }
+        scenario_full_name(&self.scenario_era_name, &self.scenario_name)
     }
 
     pub fn cities_for_faction(&self, faction_id: &str) -> Vec<&City> {
@@ -125,6 +129,12 @@ impl GameState {
         self.diplomacy
             .entry(key)
             .or_insert_with(|| DiplomaticRelation::new(a.to_string(), b.to_string()))
+    }
+
+    pub(crate) fn player_pending_commands(&self) -> impl Iterator<Item = &Command> {
+        self.pending_commands
+            .iter()
+            .filter(|command| command.issuer_faction_id == self.player_faction_id)
     }
 
     pub fn pending_city_ids(&self) -> BTreeSet<&str> {
@@ -187,16 +197,6 @@ pub fn scenario_full_name(era_name: &str, name: &str) -> String {
     }
 }
 
-fn scenario_title_from_legacy_name(name: &str) -> String {
-    let trimmed = name.trim();
-    if let Some((era, title)) = trimmed.split_once(' ') {
-        if era.ends_with('年') && !title.trim().is_empty() {
-            return title.trim().to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum GameStatus {
     Running,
@@ -209,7 +209,6 @@ pub struct Faction {
     pub id: FactionId,
     pub name: String,
     pub ruler_id: OfficerId,
-    #[serde(default)]
     pub heir_id: Option<OfficerId>,
     pub color: [f32; 3],
     pub selectable: bool,
@@ -284,13 +283,12 @@ pub struct ArmyMovement {
     pub commander_id: OfficerId,
     pub officer_ids: Vec<OfficerId>,
     pub troops: TroopPool,
-    #[serde(default)]
+    pub cargo: ResourceBundle,
+    pub stock: StockCargo,
+    pub stock_delivery_waiting: bool,
     pub food_supply: u32,
-    #[serde(default)]
     pub wounded_troops: TroopPool,
-    #[serde(default)]
     pub assignments: Vec<ExpeditionAssignment>,
-    #[serde(default)]
     pub siege_started_turn: Option<u32>,
     pub training: u8,
     pub distance_li: u32,
@@ -302,6 +300,7 @@ pub struct ArmyMovement {
 pub enum ArmyMovementKind {
     Transfer,
     Expedition,
+    Retreat,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -547,7 +546,6 @@ pub struct DiplomaticRelation {
     pub faction_b: FactionId,
     pub score: i16,
     pub truce_until_turn: Option<u32>,
-    #[serde(default)]
     pub passage_rights: BTreeMap<FactionId, u32>,
 }
 
@@ -572,8 +570,10 @@ impl DiplomaticRelation {
             .is_some_and(|until| *until >= turn)
     }
 
-    pub fn is_hostile(&self) -> bool {
-        self.score <= -80 && self.truce_until_turn.is_none() && self.passage_rights.is_empty()
+    pub fn is_hostile(&self, turn: u32) -> bool {
+        self.score <= -80
+            && !self.has_active_truce(turn)
+            && !self.passage_rights.values().any(|until| *until >= turn)
     }
 
     pub fn mark_hostile(&mut self, faction_a: &str, faction_b: &str) {
@@ -586,11 +586,8 @@ impl DiplomaticRelation {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResourceBundle {
-    #[serde(default)]
     pub gold: i32,
-    #[serde(default)]
     pub food: i32,
-    #[serde(default)]
     pub materials: i32,
 }
 
@@ -599,8 +596,10 @@ impl ResourceBundle {
         self.gold <= 0 && self.food <= 0 && self.materials <= 0
     }
 
-    pub fn value(&self) -> i32 {
-        self.gold.max(0) + self.food.max(0) / 2 + self.materials.max(0) * 2
+    pub fn value(&self) -> i64 {
+        i64::from(self.gold.max(0))
+            + i64::from(self.food.max(0)) / 2
+            + i64::from(self.materials.max(0)) * 2
     }
 }
 
@@ -612,16 +611,36 @@ pub enum DiplomacyActionKind {
     DeclareWar,
     PassageRight,
     ResourceExchange,
+    DemandSurrender,
 }
 
 impl DiplomacyActionKind {
-    pub const ALL: [Self; 6] = [
+    pub const fn acceptance_threshold(self) -> Option<i32> {
+        match self {
+            Self::ImproveRelations | Self::DeclareWar | Self::DemandSurrender => None,
+            Self::ResourceExchange => Some(0),
+            Self::Truce => Some(-40),
+            Self::RequestPeace => Some(-20),
+            Self::PassageRight => Some(10),
+        }
+    }
+
+    pub const fn treaty_months(self) -> Option<u32> {
+        match self {
+            Self::Truce => Some(6),
+            Self::RequestPeace | Self::PassageRight => Some(12),
+            _ => None,
+        }
+    }
+
+    pub const ALL: [Self; 7] = [
         Self::ImproveRelations,
         Self::RequestPeace,
         Self::Truce,
         Self::DeclareWar,
         Self::PassageRight,
         Self::ResourceExchange,
+        Self::DemandSurrender,
     ];
 
     pub fn label(self) -> &'static str {
@@ -632,6 +651,7 @@ impl DiplomacyActionKind {
             Self::DeclareWar => "宣战",
             Self::PassageRight => "借道",
             Self::ResourceExchange => "互市",
+            Self::DemandSurrender => "劝降",
         }
     }
 }
@@ -643,9 +663,7 @@ pub struct DiplomacyOrder {
     pub kind: DiplomacyActionKind,
     pub source_city_id: CityId,
     pub receive_city_id: CityId,
-    #[serde(default)]
     pub offer: ResourceBundle,
-    #[serde(default)]
     pub request: ResourceBundle,
     pub submitted_turn: u32,
 }
@@ -672,8 +690,31 @@ impl Command {
             CommandKind::BuildFacility { kind } => {
                 format!("建设设施 {}", facility_kind_name(*kind))
             }
+            CommandKind::DemolishFacility { kind } => {
+                format!("拆除设施 {}", facility_kind_name(*kind))
+            }
             CommandKind::Recruit { kind, amount } => format!("征兵 {} {amount}", kind.label()),
             CommandKind::Train => "训练".to_string(),
+            CommandKind::SellGrain { lots } => format!("出售余粮 {lots} 批"),
+            CommandKind::Study { focus } => format!("研修{}", focus.label()),
+            CommandKind::Sortie {
+                target_commander_id,
+                kind,
+                amount,
+            } => {
+                format!("出城迎击 {target_commander_id}: {} {amount}", kind.label())
+            }
+            CommandKind::RecallExpedition => "撤回围城部队".to_string(),
+            CommandKind::ResupplyExpedition {
+                target_commander_id,
+                food,
+            } => format!("向 {target_commander_id} 所部运送 {food} 粮"),
+            CommandKind::Provision { item, action } => {
+                format!("{}{}", action.label(), item.name())
+            }
+            CommandKind::Outfit { equipment, action } => {
+                format!("{}{}", action.label(), equipment.name())
+            }
             CommandKind::AppointGovernor { target_officer_id } => {
                 format!("任命太守 {target_officer_id}")
             }
@@ -681,10 +722,20 @@ impl Command {
                 target_city_id,
                 troops,
                 officer_ids,
+                resources,
+                stock,
             } => format!(
-                "调动到 {target_city_id}: 兵力 {}, 武将 {}",
+                "调动到 {target_city_id}: 兵力 {}, 随行武将 {}, 金 {}、粮 {}、建材 {}{}",
                 troops.total(),
-                officer_ids.len()
+                officer_ids.len(),
+                resources.gold,
+                resources.food,
+                resources.materials,
+                if stock.is_empty() {
+                    String::new()
+                } else {
+                    format!("，府库货物 {}", stock.summary())
+                },
             ),
             CommandKind::Expedition {
                 target_city_id,
@@ -697,10 +748,6 @@ impl Command {
                     assignments.len(),
                 )
             }
-            CommandKind::Diplomacy {
-                target_faction_id,
-                proposal,
-            } => format!("外交 {target_faction_id} {proposal:?}"),
         }
     }
 
@@ -709,6 +756,9 @@ impl Command {
             ids.insert(officer_id);
         }
         match &self.kind {
+            CommandKind::AppointGovernor { target_officer_id } => {
+                ids.insert(target_officer_id);
+            }
             CommandKind::Transfer { officer_ids, .. } => {
                 for officer_id in officer_ids {
                     ids.insert(officer_id);
@@ -733,11 +783,38 @@ pub enum CommandKind {
     BuildFacility {
         kind: FacilityKind,
     },
+    DemolishFacility {
+        kind: FacilityKind,
+    },
     Recruit {
         kind: TroopKind,
         amount: u32,
     },
     Train,
+    SellGrain {
+        lots: u8,
+    },
+    Study {
+        focus: StudyFocus,
+    },
+    Sortie {
+        target_commander_id: OfficerId,
+        kind: TroopKind,
+        amount: u32,
+    },
+    RecallExpedition,
+    ResupplyExpedition {
+        target_commander_id: OfficerId,
+        food: u32,
+    },
+    Provision {
+        item: ItemKind,
+        action: ItemAction,
+    },
+    Outfit {
+        equipment: EquipmentKind,
+        action: EquipmentAction,
+    },
     AppointGovernor {
         target_officer_id: OfficerId,
     },
@@ -745,16 +822,13 @@ pub enum CommandKind {
         target_city_id: CityId,
         troops: TroopPool,
         officer_ids: Vec<OfficerId>,
+        resources: ResourceBundle,
+        stock: StockCargo,
     },
     Expedition {
         target_city_id: CityId,
         assignments: Vec<ExpeditionAssignment>,
-        #[serde(default)]
         food_supply: u32,
-    },
-    Diplomacy {
-        target_faction_id: FactionId,
-        proposal: DiplomacyProposal,
     },
 }
 
@@ -775,13 +849,6 @@ impl DevelopmentFocus {
             Self::Order => "治安",
         }
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum DiplomacyProposal {
-    ImproveRelations,
-    Truce,
-    DeclareWar,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

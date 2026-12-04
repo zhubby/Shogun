@@ -3,8 +3,8 @@ use bevy_egui::egui;
 use egui_extras::{Column, TableBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::i18n::{Translator, UiLanguage, args};
-use super::super::labels::officer_gender_label;
+use super::super::i18n::{Translator, args};
+use super::super::labels::{officer_age_label, officer_gender_label};
 use super::super::state::{
     GameUiState, OfficerBrowserFilters, OfficerGenderFilter, OfficerStatusFilter,
 };
@@ -422,7 +422,7 @@ pub(in crate::core) fn officer_browser_table(
                     table_row.col(|ui| officer_row_tools(ui, &row, &mut table_response, t));
                     table_row.col(|ui| officer_row_cell(ui, &row.name));
                     table_row.col(|ui| officer_row_cell(ui, &row.gender));
-                    table_row.col(|ui| officer_row_cell(ui, row.age.to_string()));
+                    table_row.col(|ui| officer_row_cell(ui, &row.age_label));
                     table_row.col(|ui| officer_row_cell(ui, &row.faction_name));
                     table_row.col(|ui| officer_row_cell(ui, &row.city_name));
                     table_row.col(|ui| officer_row_cell(ui, &row.office_name));
@@ -455,17 +455,35 @@ pub(in crate::core) fn officer_browser_table(
                 });
             }
         });
+    // Reopening an existing Area in the same frame that its parent receives a
+    // click can otherwise leave the parent above the detail/editor window.
+    if ui.layer_id().order == egui::Order::Foreground {
+        for (opened, child) in [
+            (
+                table_response.view_officer_id.is_some(),
+                "officer_detail_modal",
+            ),
+            (
+                table_response.edit_officer_id.is_some(),
+                "officer_profile_edit_modal",
+            ),
+        ] {
+            if opened {
+                ui.ctx().set_sublayer(
+                    ui.layer_id(),
+                    egui::LayerId::new(egui::Order::Foreground, egui::Id::new(child)),
+                );
+            }
+        }
+    }
     table_response
 }
 
 pub(in crate::core) fn officer_tag_label(
     definition: &OfficerTagDefinition,
-    t: &Translator,
+    _t: &Translator,
 ) -> String {
-    match t.language() {
-        UiLanguage::English => definition.label_en.clone(),
-        UiLanguage::SimplifiedChinese => definition.label_zh.clone(),
-    }
+    definition.label_zh.clone()
 }
 
 pub(super) fn officer_tag_display_text(game: &GameState, tag_id: &str, t: &Translator) -> String {
@@ -540,7 +558,7 @@ pub(super) struct OfficerBrowserRow {
     name: String,
     faction_id: FactionId,
     gender: String,
-    age: u32,
+    age_label: String,
     faction_name: String,
     city_name: String,
     office_name: String,
@@ -707,18 +725,18 @@ pub(super) fn filtered_officer_rows(
                 name: officer.name.clone(),
                 faction_id: officer.faction_id.clone(),
                 gender: officer_gender_label(t, &officer.gender),
-                age: officer.age_at(game.year),
+                age_label: officer_age_label(officer, game.year, t),
                 faction_name,
                 city_name,
                 office_name,
                 salary: officer_monthly_salary(officer),
                 status: officer_status_label(&officer.status, t),
                 loyalty: officer.loyalty,
-                leadership: officer.stats.leadership,
-                strength: officer.stats.strength,
-                intelligence: officer.stats.intelligence,
-                politics: officer.stats.politics,
-                charm: officer.stats.charm,
+                leadership: officer.effective_stats().leadership,
+                strength: officer.effective_stats().strength,
+                intelligence: officer.effective_stats().intelligence,
+                politics: officer.effective_stats().politics,
+                charm: officer.effective_stats().charm,
             }
         })
         .collect();
@@ -812,17 +830,12 @@ fn normalized_officer_tag_ids(officer: &Officer, game: &GameState) -> BTreeSet<S
         .as_ref()
         .into_iter()
         .flat_map(|profile| profile.tags.iter())
-        .filter_map(|tag| {
-            if game
-                .officer_tag_definitions
+        .filter(|tag| {
+            game.officer_tag_definitions
                 .iter()
-                .any(|definition| definition.id == *tag)
-            {
-                Some(tag.clone())
-            } else {
-                game.officer_tag_aliases.get(tag).cloned()
-            }
+                .any(|definition| &definition.id == *tag)
         })
+        .cloned()
         .collect()
 }
 
@@ -941,11 +954,16 @@ mod tests {
         assert!(!filtered_officer_rows(&state.officer_browser_filters, game, &zh()).is_empty());
 
         state.officer_browser_filters.search = "平原".to_string();
-        assert!(
-            filtered_officer_rows(&state.officer_browser_filters, game, &zh())
-                .iter()
-                .all(|row| row.city_name == "平原")
-        );
+        let rows = filtered_officer_rows(&state.officer_browser_filters, game, &zh());
+        assert!(rows.iter().any(|row| row.city_name == "平原"));
+        assert!(rows.iter().any(|row| {
+            row.city_name != "平原"
+                && game.officers[&row.id]
+                    .profile
+                    .as_ref()
+                    .and_then(|profile| profile.native_place.as_deref())
+                    .is_some_and(|place| place.contains("平原"))
+        }));
     }
 
     #[test]
@@ -976,6 +994,21 @@ mod tests {
     #[test]
     fn officer_browser_tag_filters_use_or_within_category_and_and_across_categories() {
         let mut state = ui_state_with_game();
+        let game = state.game.as_mut().unwrap();
+        for (id, tags) in [
+            ("guan_yu", ["role:general", "affiliation:shu_han"]),
+            ("jian_yong", ["role:administrator", "affiliation:shu_han"]),
+            ("zhang_fei", ["role:general", "affiliation:cao_wei"]),
+            ("liu_bei", ["role:ruler", "affiliation:shu_han"]),
+        ] {
+            game.officers
+                .get_mut(id)
+                .unwrap()
+                .profile
+                .as_mut()
+                .unwrap()
+                .tags = tags.map(str::to_owned).into();
+        }
         state
             .officer_browser_filters
             .tag_ids
@@ -992,7 +1025,9 @@ mod tests {
         let game = state.game.as_ref().unwrap();
         let rows = filtered_officer_rows(&state.officer_browser_filters, game, &zh());
 
-        assert!(!rows.is_empty());
+        let ids: BTreeSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert!(ids.contains("guan_yu") && ids.contains("jian_yong"));
+        assert!(!ids.contains("zhang_fei") && !ids.contains("liu_bei"));
         assert!(rows.iter().all(|row| {
             let officer = &game.officers[&row.id];
             let tags = normalized_officer_tag_ids(officer, game);
@@ -1002,13 +1037,13 @@ mod tests {
     }
 
     #[test]
-    fn officer_browser_tag_filter_matches_legacy_profile_tags_and_resets() {
+    fn officer_browser_tag_filter_matches_profile_tags_and_resets() {
         let mut state = ui_state_with_game();
         {
             let game = state.game.as_mut().unwrap();
             let officer = game.officers.get_mut("liu_bei").unwrap();
             let profile = officer.profile.as_mut().unwrap();
-            profile.tags = vec!["ruler".to_string(), "shu_han".to_string()];
+            profile.tags = vec!["role:ruler".to_string(), "affiliation:shu_han".to_string()];
         }
         state
             .officer_browser_filters

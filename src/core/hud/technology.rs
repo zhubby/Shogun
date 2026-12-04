@@ -9,6 +9,7 @@ use super::super::style::{
     modal_title_bar, war_border, war_danger, war_gold, war_panel_frame, war_sub_panel_frame,
     war_success, war_text_muted, war_warning,
 };
+use super::super::ui_art::{self, UiIcon};
 pub(super) fn technology_hud(
     ctx: &egui::Context,
     ui_state: &mut GameUiState,
@@ -67,12 +68,17 @@ fn technology_panel(
 
     ui.horizontal(|ui| {
         for branch in [TechnologyBranch::Military, TechnologyBranch::Domestic] {
-            if ui
-                .selectable_label(
-                    ui_state.selected_technology_branch == branch,
-                    technology_branch_label(t, branch),
-                )
-                .clicked()
+            let icon = match branch {
+                TechnologyBranch::Military => UiIcon::Formation,
+                TechnologyBranch::Domestic => UiIcon::Agriculture,
+            };
+            if ui_art::toggle_button(
+                ui,
+                icon,
+                technology_branch_label(t, branch),
+                ui_state.selected_technology_branch == branch,
+            )
+            .clicked()
             {
                 ui_state.selected_technology_branch = branch;
                 ui_state.selected_technology_id = game
@@ -140,7 +146,7 @@ fn technology_tree(
                 if response.clicked() {
                     ui_state.selected_technology_id = spec.id.clone();
                 }
-                response.on_hover_text(spec.effect.as_str());
+                response.on_hover_text(format!("{}\n{}", spec.name, spec.effect));
                 ui.add_space(7.0);
             }
         });
@@ -176,7 +182,7 @@ fn technology_tree_node(
             rect.shrink2(egui::vec2(1.0, 3.0)),
             5.0,
             fill,
-            egui::Stroke::new(1.0, if selected { war_gold() } else { war_border() }),
+            egui::Stroke::new(1.0_f32, if selected { war_gold() } else { war_border() }),
             egui::StrokeKind::Inside,
         );
     }
@@ -187,11 +193,11 @@ fn technology_tree_node(
         let bottom = egui::pos2(trunk_x, node_center.y);
         painter.line_segment(
             [top, bottom],
-            egui::Stroke::new(1.0, tree_line_color(status)),
+            egui::Stroke::new(1.0_f32, tree_line_color(status)),
         );
         painter.line_segment(
             [bottom, egui::pos2(node_center.x - 14.0, node_center.y)],
-            egui::Stroke::new(1.0, tree_line_color(status)),
+            egui::Stroke::new(1.0_f32, tree_line_color(status)),
         );
     }
     if has_parent {
@@ -203,17 +209,44 @@ fn technology_tree_node(
     }
 
     painter.circle_filled(node_center, 14.0, visuals.fill);
-    painter.circle_stroke(node_center, 14.0, egui::Stroke::new(1.2, visuals.stroke));
-    painter.text(
+    painter.circle_stroke(
         node_center,
-        egui::Align2::CENTER_CENTER,
-        technology_icon(spec),
-        egui::FontId::proportional(18.0),
-        visuals.icon_color,
+        14.0,
+        egui::Stroke::new(1.2_f32, visuals.stroke),
     );
+    let icon_tint = if status == TechnologyNodeStatus::Locked {
+        egui::Color32::from_gray(125)
+    } else {
+        egui::Color32::WHITE
+    };
+    if !ui_art::paint_icon(
+        &painter,
+        egui::Rect::from_center_size(node_center, egui::Vec2::splat(26.0)),
+        technology_art_icon(spec),
+        icon_tint,
+    ) {
+        painter.text(
+            node_center,
+            egui::Align2::CENTER_CENTER,
+            technology_icon(spec),
+            egui::FontId::proportional(18.0),
+            visuals.icon_color,
+        );
+    }
 
     let text_left = node_center.x + 23.0;
-    painter.text(
+    let badge_text = visuals.label;
+    let badge_width = (badge_text.chars().count() as f32 * 13.0 + 18.0).clamp(54.0, 90.0);
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - badge_width - 8.0, rect.center().y - 13.0),
+        egui::vec2(badge_width, 26.0),
+    );
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top()),
+        egui::pos2((badge_rect.left() - 6.0).max(text_left), rect.bottom()),
+    );
+    let text_painter = painter.with_clip_rect(text_rect);
+    text_painter.text(
         egui::pos2(text_left, rect.top() + 6.0),
         egui::Align2::LEFT_TOP,
         spec.name.as_str(),
@@ -246,7 +279,7 @@ fn technology_tree_node(
             ]),
         )
     };
-    painter.text(
+    text_painter.text(
         egui::pos2(text_left, rect.top() + 29.0),
         egui::Align2::LEFT_TOP,
         meta,
@@ -254,17 +287,11 @@ fn technology_tree_node(
         war_text_muted(),
     );
 
-    let badge_text = visuals.label;
-    let badge_width = (badge_text.chars().count() as f32 * 13.0 + 18.0).clamp(54.0, 90.0);
-    let badge_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - badge_width - 8.0, rect.center().y - 13.0),
-        egui::vec2(badge_width, 26.0),
-    );
     painter.rect(
         badge_rect,
         4.0,
         visuals.badge_fill,
-        egui::Stroke::new(1.0, visuals.stroke),
+        egui::Stroke::new(1.0_f32, visuals.stroke),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -297,6 +324,7 @@ fn technology_detail(
         .map(|state| technology_progress(state, &spec.id))
         .unwrap_or_default();
     let total_gold = faction_total_gold(game, &faction_id);
+    let available_gold = faction_available_gold(game, &faction_id);
     let cost = effective_technology_cost(game, &faction_id, &spec.id).unwrap_or(spec.gold_cost);
     let missing = missing_prerequisite_names(faction_state, &game.technology_catalog, &spec.id)
         .unwrap_or_default();
@@ -305,7 +333,10 @@ fn technology_detail(
     let is_active =
         faction_state.is_some_and(|state| state.active.as_deref() == Some(spec.id.as_str()));
 
-    ui.heading(egui::RichText::new(spec.name.as_str()).color(war_gold()));
+    ui.horizontal(|ui| {
+        ui_art::icon(ui, technology_art_icon(spec), 28.0);
+        ui.heading(egui::RichText::new(spec.name.as_str()).color(war_gold()));
+    });
     ui.label(t.text_args(
         "technology-detail-meta",
         &args([
@@ -326,6 +357,10 @@ fn technology_detail(
     ui.label(t.text_args(
         "technology-current-gold",
         &args([("gold", total_gold.to_string())]),
+    ));
+    ui.label(t.text_args(
+        "technology-available-gold",
+        &args([("gold", available_gold.to_string())]),
     ));
     ui.label(t.text_args(
         "technology-progress",
@@ -393,12 +428,12 @@ fn technology_detail(
         }
         return;
     }
-    if total_gold < cost {
+    if available_gold < cost {
         ui.colored_label(
             war_danger(),
             t.text_args(
                 "technology-gold-shortfall",
-                &args([("gold", (cost - total_gold).to_string())]),
+                &args([("gold", (cost - available_gold).to_string())]),
             ),
         );
         ui.add_enabled(
@@ -483,7 +518,7 @@ fn technology_node_status(
         return TechnologyNodeStatus::Locked;
     }
     if effective_technology_cost(game, &game.player_faction_id, &spec.id)
-        .is_ok_and(|cost| faction_total_gold(game, &game.player_faction_id) >= cost)
+        .is_ok_and(|cost| faction_available_gold(game, &game.player_faction_id) >= cost)
     {
         TechnologyNodeStatus::Available
     } else {
@@ -613,6 +648,29 @@ fn technology_icon(spec: &TechnologySpec) -> &'static str {
         "bank" => egui_phosphor::regular::BANK,
         "seal_check" => egui_phosphor::regular::SEAL_CHECK,
         _ => egui_phosphor::regular::CIRCLES_THREE_PLUS,
+    }
+}
+
+fn technology_art_icon(spec: &TechnologySpec) -> UiIcon {
+    match spec.icon_id.as_str() {
+        "users" => UiIcon::Recruit,
+        "stack" | "hammer" | "gear" => UiIcon::Materials,
+        "map_trifold" | "bank" => UiIcon::Transport,
+        "sword" => UiIcon::Troops,
+        "flag" | "arrows_out_cardinal" => UiIcon::Formation,
+        "shield" => UiIcon::Shield,
+        "barn" | "warehouse" => UiIcon::Food,
+        "fire" => UiIcon::Fire,
+        "arrows_clockwise" => UiIcon::Train,
+        "medal" => UiIcon::Prestige,
+        "crown" | "seal_check" => UiIcon::Faction,
+        "identification_card" | "scroll" => UiIcon::Archive,
+        "drop" | "waves" => UiIcon::Water,
+        "coins" => UiIcon::Gold,
+        "scales" => UiIcon::Trade,
+        "bridge" => UiIcon::Bridge,
+        "clipboard_text" => UiIcon::Law,
+        _ => UiIcon::Technology,
     }
 }
 

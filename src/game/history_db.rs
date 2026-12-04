@@ -1,7 +1,8 @@
 use super::city::{
-    City, CityCatalog, CityFacility, CityProfile, CityScale, FacilityKind, SourceConfidence,
-    city_facility_slots,
+    CITY_MAX_LEVEL, City, CityCatalog, CityFacility, CityProfile, CityScale, FACILITY_MAX_LEVEL,
+    FacilityKind, SourceConfidence, city_facility_slots,
 };
+use super::equipment::EquipmentKind;
 use super::events::{
     DynamicEventChoice, DynamicEventCondition, DynamicEventConditionKind, DynamicEventEffect,
     DynamicEventEffectKind, DynamicEventRequirement, DynamicEventRequirementKind,
@@ -9,16 +10,20 @@ use super::events::{
     EventChoiceRequirements, GameEventKind, GameEventScope, GameEventSeverity,
 };
 use super::ids::{CityId, FactionId, OfficerId, ScenarioId, WILD_FACTION_ID};
+use super::incidents::record_scenario_opening;
+use super::items::ItemKind;
 use super::model::{
     Controller, DiplomaticRelation, Faction, GameState, GameStatus, MapPosition, Road,
-    SAVE_VERSION, TroopPool, deterministic_index_seed, diplomacy_key, scenario_full_name,
+    SAVE_VERSION, ScenarioBriefing, TroopPool, deterministic_index_seed, diplomacy_key,
+    scenario_full_name,
 };
 use super::officer::{
     Officer, OfficerCatalog, OfficerGender, OfficerProfile, OfficerProfileUpdate,
     OfficerRelationship, OfficerRelationshipKind, OfficerStats, OfficerStatus, OfficerTagCategory,
     OfficerTagDefinition,
 };
-use super::personnel::normalize_personnel_state;
+use super::personnel::ADULT_AGE;
+use super::stories::{StoryChapter, StoryLink, validate_story_catalog};
 use super::technology::{
     FactionTechnologyState, TechnologyBranch, TechnologyCatalog, TechnologyEffect,
     TechnologyEffectKind, TechnologySpec,
@@ -64,6 +69,8 @@ pub struct HistoricalScenario {
     pub id: ScenarioId,
     pub name: String,
     pub era_name: String,
+    #[serde(default)]
+    pub briefing: ScenarioBriefing,
     pub year: i32,
     pub month: u8,
 }
@@ -85,6 +92,8 @@ pub struct LifeEvent {
     pub city_id: Option<CityId>,
     pub loyalty: Option<u8>,
     pub notes: String,
+    pub(crate) requires_defeated_faction_id: Option<FactionId>,
+    pub(crate) requires_target_city_control: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,6 +103,26 @@ pub enum LifeEventKind {
     MoveToCity,
     BecomeUnavailable,
     Die,
+}
+
+#[derive(Debug, Default)]
+pub struct OfficerHistory {
+    pub events: Vec<OfficerHistoryEvent>,
+    pub sources: Vec<OfficerHistorySource>,
+}
+
+#[derive(Debug)]
+pub struct OfficerHistoryEvent {
+    pub event: LifeEvent,
+    pub faction_name: Option<String>,
+    pub city_name: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct OfficerHistorySource {
+    pub title: String,
+    pub url: Option<String>,
+    pub notes: String,
 }
 
 pub trait HistoricalCatalog:
@@ -114,17 +143,34 @@ pub trait HistoricalCatalog:
 pub struct SqliteHistoricalCatalog {
     pool: SqlitePool,
     runtime: tokio::runtime::Runtime,
+    has_life_event_faction_condition: bool,
+    has_life_event_city_condition: bool,
 }
 
 impl SqliteHistoricalCatalog {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HistoryDbError> {
         let runtime = history_db_runtime()?;
-        let pool = runtime.block_on(async {
+        let (pool, life_event_columns) = runtime.block_on(async {
             let pool = open_history_pool(path.as_ref(), false).await?;
             validate_history_database(&pool).await?;
-            Ok::<_, HistoryDbError>(pool)
+            let life_event_columns = sqlx::query_scalar::<_, String>(
+                "SELECT name FROM pragma_table_info('officer_life_events')",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(HistoryDbError::Sqlx)?;
+            Ok::<_, HistoryDbError>((pool, life_event_columns))
         })?;
-        Ok(Self { pool, runtime })
+        Ok(Self {
+            pool,
+            runtime,
+            has_life_event_faction_condition: life_event_columns
+                .iter()
+                .any(|name| name == "requires_defeated_faction_id"),
+            has_life_event_city_condition: life_event_columns
+                .iter()
+                .any(|name| name == "requires_target_city_control"),
+        })
     }
 
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self, HistoryDbError> {
@@ -139,7 +185,12 @@ impl SqliteHistoricalCatalog {
             validate_history_database(&pool).await?;
             Ok::<_, HistoryDbError>(pool)
         })?;
-        Ok(Self { pool, runtime })
+        Ok(Self {
+            pool,
+            runtime,
+            has_life_event_faction_condition: true,
+            has_life_event_city_condition: true,
+        })
     }
 
     pub fn open_default() -> Result<Self, HistoryDbError> {
@@ -155,6 +206,9 @@ impl SqliteHistoricalCatalog {
     }
 
     pub fn default_data_dir() -> PathBuf {
+        if let Some(path) = super::profile_data_dir() {
+            return path;
+        }
         ProjectDirs::from("", "", "Shogun")
             .map(|dirs| dirs.data_local_dir().to_path_buf())
             .unwrap_or_else(Self::fallback_data_dir)
@@ -176,7 +230,28 @@ impl SqliteHistoricalCatalog {
             validate_history_database(&pool).await?;
             Ok::<_, HistoryDbError>(pool)
         })?;
-        Ok(Self { pool, runtime })
+        Ok(Self {
+            pool,
+            runtime,
+            has_life_event_faction_condition: true,
+            has_life_event_city_condition: true,
+        })
+    }
+
+    fn life_event_faction_condition_column(&self) -> &'static str {
+        if self.has_life_event_faction_condition {
+            "requires_defeated_faction_id"
+        } else {
+            "NULL AS requires_defeated_faction_id"
+        }
+    }
+
+    fn life_event_city_condition_column(&self) -> &'static str {
+        if self.has_life_event_city_condition {
+            "requires_target_city_control"
+        } else {
+            "0 AS requires_target_city_control"
+        }
     }
 
     fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -188,6 +263,63 @@ impl SqliteHistoricalCatalog {
         officer_id: &str,
     ) -> Result<Vec<OfficerRelationship>, HistoryDbError> {
         self.block_on(async { officer_relationships(&self.pool, officer_id).await })
+    }
+
+    pub fn officer_histories(&self) -> Result<BTreeMap<OfficerId, OfficerHistory>, HistoryDbError> {
+        self.block_on(async {
+            let query = format!(
+                "SELECT e.id, e.officer_id, e.event_year, e.event_month, e.event_kind,
+                        e.faction_id, e.city_id, e.loyalty, e.notes, {}, {},
+                        f.name AS faction_name, c.name AS city_name
+                 FROM officer_life_events e
+                 LEFT JOIN factions f ON f.id = e.faction_id
+                 LEFT JOIN cities c ON c.id = e.city_id
+                 ORDER BY e.officer_id, e.event_year, e.event_month, e.id",
+                self.life_event_faction_condition_column(),
+                self.life_event_city_condition_column(),
+            );
+            let rows = sqlx::query(&query)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(HistoryDbError::Sqlx)?;
+            let mut histories = BTreeMap::<OfficerId, OfficerHistory>::new();
+            for row in rows {
+                let faction_name = row.get("faction_name");
+                let city_name = row.get("city_name");
+                let event = life_event_from_row(row)?;
+                histories
+                    .entry(event.officer_id.clone())
+                    .or_default()
+                    .events
+                    .push(OfficerHistoryEvent {
+                        event,
+                        faction_name,
+                        city_name,
+                    });
+            }
+
+            let sources = sqlx::query(
+                "SELECT officer_id, external_id, source_url, notes
+                 FROM officer_external_ids
+                 WHERE source = 'biography_review_024' OR source GLOB 'service_chronology_*'
+                 ORDER BY officer_id, source, external_id",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(HistoryDbError::Sqlx)?;
+            for source in sources {
+                histories
+                    .entry(source.get("officer_id"))
+                    .or_default()
+                    .sources
+                    .push(OfficerHistorySource {
+                        title: source.get("external_id"),
+                        url: source.get("source_url"),
+                        notes: source.get("notes"),
+                    });
+            }
+            Ok(histories)
+        })
     }
 
     pub fn update_officer_profile(
@@ -220,7 +352,9 @@ impl SqliteHistoricalCatalog {
                      charm = ?11,
                      confidence = ?12,
                      biography = ?13,
-                     notes = ?14
+                     notes = ?14,
+                     birth_year_estimated = ?16,
+                     death_year_estimated = ?17
                  WHERE id = ?15",
             )
             .bind(name)
@@ -238,6 +372,8 @@ impl SqliteHistoricalCatalog {
             .bind(biography)
             .bind(notes)
             .bind(officer_id)
+            .bind(update.birth_year.is_some() && update.birth_year_estimated)
+            .bind(update.death_year.is_some() && update.death_year_estimated)
             .execute(&mut *tx)
             .await
             .map(|result| result.rows_affected())
@@ -456,6 +592,7 @@ impl OfficerCatalog for SqliteHistoricalCatalog {
         self.block_on(async {
             let rows = sqlx::query(
                 "SELECT id, name, courtesy_name, native_place, birth_year, death_year,
+                        birth_year_estimated, death_year_estimated,
                         gender, leadership, strength, intelligence, politics, charm,
                         confidence, biography, notes
                  FROM officers
@@ -484,6 +621,7 @@ impl OfficerCatalog for SqliteHistoricalCatalog {
         self.block_on(async {
             let row = sqlx::query(
                 "SELECT id, name, courtesy_name, native_place, birth_year, death_year,
+                        birth_year_estimated, death_year_estimated,
                         gender, leadership, strength, intelligence, politics, charm,
                         confidence, biography, notes
                  FROM officers
@@ -506,30 +644,13 @@ impl OfficerCatalog for SqliteHistoricalCatalog {
     fn officer_tag_definitions(&self) -> Result<Vec<OfficerTagDefinition>, Self::Error> {
         self.block_on(async { officer_tag_definitions(&self.pool).await })
     }
-
-    fn officer_tag_aliases(&self) -> Result<Vec<(String, String)>, Self::Error> {
-        self.block_on(async {
-            let rows = sqlx::query(
-                "SELECT alias, tag_id
-                 FROM officer_tag_aliases
-                 ORDER BY alias",
-            )
-            .fetch_all(&self.pool)
-            .await
-            .map_err(HistoryDbError::Sqlx)?;
-            Ok(rows
-                .into_iter()
-                .map(|row| (row.get("alias"), row.get("tag_id")))
-                .collect())
-        })
-    }
 }
 
 impl HistoricalCatalog for SqliteHistoricalCatalog {
     fn scenarios(&self) -> Result<Vec<HistoricalScenario>, HistoryDbError> {
         self.block_on(async {
             let rows = sqlx::query(
-                "SELECT id, name, era_name, year, month FROM scenarios ORDER BY year, month",
+                "SELECT id, name, era_name, background_zh, year, month FROM scenarios ORDER BY year, month",
             )
             .fetch_all(&self.pool)
             .await
@@ -540,6 +661,9 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
                     id: row.get("id"),
                     name: row.get("name"),
                     era_name: row.get("era_name"),
+                    briefing: ScenarioBriefing {
+                        background_zh: row.get("background_zh"),
+                    },
                     year: row.get("year"),
                     month: row.get::<i64, _>("month") as u8,
                 })
@@ -549,13 +673,27 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
 
     fn selectable_factions(&self, scenario_id: &str) -> Result<Vec<Faction>, HistoryDbError> {
         self.block_on(async {
-            let rows = sqlx::query(
-                "SELECT f.id, f.name, s.ruler_id, f.color_r, f.color_g, f.color_b, s.selectable
+            let has_scenario_names = history_table_names(&self.pool)
+                .await?
+                .contains("scenario_faction_names");
+            let (name, scenario_names_join) = if has_scenario_names {
+                (
+                    "COALESCE(n.name, f.name)",
+                    "LEFT JOIN scenario_faction_names n
+                        ON n.scenario_id = s.scenario_id AND n.faction_id = s.faction_id",
+                )
+            } else {
+                ("f.name", "")
+            };
+            let query = format!(
+                "SELECT f.id, {name} AS name, s.ruler_id, f.color_r, f.color_g, f.color_b, s.selectable
                  FROM scenario_faction_states s
                  JOIN factions f ON f.id = s.faction_id
+                 {scenario_names_join}
                  WHERE s.scenario_id = ?1 AND s.exists_in_scenario = 1
-                 ORDER BY f.id",
-            )
+                 ORDER BY f.id"
+            );
+            let rows = sqlx::query(&query)
             .bind(scenario_id)
             .fetch_all(&self.pool)
             .await
@@ -693,6 +831,8 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
         }
 
         let mut cities = BTreeMap::new();
+        let mut facility_layouts =
+            self.block_on(scenario_facility_layouts(&self.pool, scenario_id))?;
         let city_rows = self.block_on(async {
             sqlx::query(
                 "SELECT c.id, c.name, c.province, c.commandery, c.x, c.y, c.scale,
@@ -730,12 +870,26 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
                 confidence: parse_confidence(row.get::<String, _>("confidence").as_str()),
                 notes: row.get("notes"),
             };
+            let level = derive_city_level(&profile);
+            let facilities = if let Some(facilities) = facility_layouts.remove(&profile.id) {
+                if facilities.len() > city_facility_slots(level)
+                    || facilities.iter().any(|facility| facility.level > level)
+                {
+                    return Err(HistoryDbError::Invalid(format!(
+                        "剧本 {scenario_id} 的{}设施超过城池等级或槽位上限",
+                        profile.name
+                    )));
+                }
+                facilities
+            } else {
+                derive_city_facilities(&profile)
+            };
             let mut city = City {
                 id: profile.id.clone(),
                 name: profile.name.clone(),
                 faction_id: row.get("faction_id"),
                 position: profile.position,
-                level: derive_city_level(&profile),
+                level,
                 population: row.get::<i64, _>("population") as u32,
                 gold: row.get::<i64, _>("gold") as i32,
                 food: row.get::<i64, _>("food") as i32,
@@ -747,7 +901,7 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
                 commerce: row.get::<i64, _>("commerce") as u16,
                 defense: row.get::<i64, _>("defense") as u16,
                 order: row.get::<i64, _>("city_order") as u8,
-                facilities: derive_city_facilities(&profile),
+                facilities,
                 governor_id: row.get("governor_id"),
                 profile: Some(profile),
             };
@@ -804,21 +958,49 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
 
         let cutoff_events = self.life_events_until(scenario.year, scenario.month)?;
         let mut applied_event_ids = BTreeSet::new();
+        let mut deceased_officer_ids = BTreeSet::new();
         let mut officer_states: BTreeMap<OfficerId, Officer> = BTreeMap::new();
         for event in cutoff_events {
+            // Historical starts reconstruct past service before scenario postings are applied.
+            if event
+                .requires_defeated_faction_id
+                .as_ref()
+                .is_some_and(|faction| cities.values().any(|city| &city.faction_id == faction))
+            {
+                continue;
+            }
             applied_event_ids.insert(event.id.clone());
             let Some(profile) = self.officer_profile(&event.officer_id)? else {
                 continue;
             };
+            if profile.birth_year.is_some_and(|year| year > scenario.year) {
+                applied_event_ids.remove(&event.id);
+                continue;
+            }
+            if event.kind == LifeEventKind::Die {
+                deceased_officer_ids.insert(event.officer_id.clone());
+            } else if deceased_officer_ids.contains(&event.officer_id)
+                || profile.death_year.is_some_and(|year| year < scenario.year)
+            {
+                continue;
+            }
             apply_initial_life_event(
                 &mut officer_states,
                 &scenario.id,
+                scenario.year,
                 &cities,
                 &factions,
                 &profile,
                 &event,
             );
         }
+        self.block_on(apply_scenario_officer_postings(
+            &self.pool,
+            &scenario.id,
+            &cities,
+            &factions,
+            &mut officer_states,
+        ))?;
         clean_invalid_governors(&mut cities, &officer_states);
         let technologies = factions
             .keys()
@@ -826,23 +1008,22 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
             .collect();
         let technology_catalog = self.technology_catalog()?;
 
-        let mut state = GameState {
+        let mut game = GameState {
             version: SAVE_VERSION,
             scenario_id: scenario.id,
             scenario_name: scenario.name,
             scenario_era_name: scenario.era_name,
+            scenario_briefing: scenario.briefing,
             year: scenario.year,
             month: scenario.month,
             turn: 1,
             player_faction_id: player_faction_id.to_string(),
             factions,
             cities,
+            city_items: BTreeMap::new(),
+            city_equipment: BTreeMap::new(),
             officers: officer_states,
             officer_tag_definitions: self.officer_tag_definitions()?,
-            officer_tag_aliases: self
-                .officer_tag_aliases()?
-                .into_iter()
-                .collect::<BTreeMap<_, _>>(),
             roads,
             diplomacy,
             pending_diplomacy: Vec::new(),
@@ -863,24 +1044,56 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
             reports: Vec::new(),
             status: GameStatus::Running,
         };
-        normalize_personnel_state(&mut state);
-        Ok(state)
+        let opening = self.block_on(async {
+            if !history_table_names(&self.pool)
+                .await?
+                .contains("scenario_story_openings")
+            {
+                return Ok(None);
+            }
+            sqlx::query_as::<_, (String, CityId)>(
+                "SELECT template_id, city_id FROM scenario_story_openings
+                 WHERE scenario_id = ?1 AND faction_id = ?2",
+            )
+            .bind(&game.scenario_id)
+            .bind(player_faction_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(HistoryDbError::Sqlx)
+        })?;
+        if let Some((template_id, city_id)) = opening {
+            let template = self
+                .dynamic_event_templates()?
+                .into_iter()
+                .find(|template| template.id == template_id)
+                .ok_or_else(|| {
+                    HistoryDbError::Invalid(format!("缺少剧本开场事件：{template_id}"))
+                })?;
+            if template.enabled {
+                record_scenario_opening(&mut game, city_id, template)
+                    .map_err(HistoryDbError::Invalid)?;
+            }
+        }
+        Ok(game)
     }
 
     fn life_events_until(&self, year: i32, month: u8) -> Result<Vec<LifeEvent>, HistoryDbError> {
         self.block_on(async {
-            let rows = sqlx::query(
+            let query = format!(
                 "SELECT id, officer_id, event_year, event_month, event_kind,
-                        faction_id, city_id, loyalty, notes
+                        faction_id, city_id, loyalty, notes, {}, {}
                  FROM officer_life_events
                  WHERE event_year < ?1 OR (event_year = ?1 AND event_month <= ?2)
                  ORDER BY event_year, event_month, id",
-            )
-            .bind(year)
-            .bind(month)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(HistoryDbError::Sqlx)?;
+                self.life_event_faction_condition_column(),
+                self.life_event_city_condition_column(),
+            );
+            let rows = sqlx::query(&query)
+                .bind(year)
+                .bind(month)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(HistoryDbError::Sqlx)?;
             rows.into_iter().map(life_event_from_row).collect()
         })
     }
@@ -902,6 +1115,8 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
                 templates.insert(
                     id.clone(),
                     DynamicEventTemplate {
+                        opening_only: false,
+                        story: None,
                         id,
                         kind: parse_game_event_kind(row.get::<String, _>("event_kind").as_str())?,
                         severity: parse_game_event_severity(
@@ -972,11 +1187,16 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
 
             let mut choices_by_template: BTreeMap<String, Vec<DynamicEventChoice>> =
                 BTreeMap::new();
-            let choice_rows = sqlx::query(
-                "SELECT template_id, choice_id, label, description, is_default
+            let has_outcomes: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('dynamic_event_choices') WHERE name = 'outcome_text')"
+            ).fetch_one(&self.pool).await.map_err(HistoryDbError::Sqlx)?;
+            let outcome_column = if has_outcomes { "outcome_text" } else { "'' AS outcome_text" };
+            let choice_sql = format!(
+                "SELECT template_id, choice_id, label, description, is_default, {outcome_column}
                  FROM dynamic_event_choices
-                 ORDER BY template_id, sort_order, choice_id",
-            )
+                 ORDER BY template_id, sort_order, choice_id"
+            );
+            let choice_rows = sqlx::query(&choice_sql)
             .fetch_all(&self.pool)
             .await
             .map_err(HistoryDbError::Sqlx)?;
@@ -988,6 +1208,7 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
                         id: row.get("choice_id"),
                         label: row.get("label"),
                         description: row.get("description"),
+                        outcome_text: row.get("outcome_text"),
                         is_default: row.get::<bool, _>("is_default"),
                         requirements: EventChoiceRequirements::default(),
                         effects: EventChoiceEffects::default(),
@@ -1038,13 +1259,99 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
                 }
             }
 
+            let has_item_rules: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dynamic_event_choice_items')")
+                .fetch_one(&self.pool).await.map_err(HistoryDbError::Sqlx)?;
+            if has_item_rules {
+            let item_rows = sqlx::query(
+                "SELECT template_id, choice_id, item_id, required_count, change_amount
+                 FROM dynamic_event_choice_items ORDER BY template_id, choice_id, item_id",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(HistoryDbError::Sqlx)?;
+            for row in item_rows {
+                let template_id: String = row.get("template_id");
+                let choice_id: String = row.get("choice_id");
+                let item_id: String = row.get("item_id");
+                let item = ItemKind::from_id(&item_id)
+                    .ok_or_else(|| HistoryDbError::Invalid(format!("未知事件物资 {item_id}")))?;
+                if let Some(choice) = choice_mut(&mut choices_by_template, &template_id, &choice_id)
+                {
+                    choice
+                        .requirements
+                        .city_items
+                        .insert(item, row.get::<i64, _>("required_count") as u32);
+                    choice
+                        .effects
+                        .city_items
+                        .insert(item, row.get::<i64, _>("change_amount") as i32);
+                }
+            }
+
+            }
             for (template_id, choices) in choices_by_template {
                 if let Some(template) = templates.get_mut(&template_id) {
                     template.choices = choices;
                 }
             }
 
-            Ok(templates.into_values().collect())
+            let has_stories: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_story_chapters')")
+                .fetch_one(&self.pool).await.map_err(HistoryDbError::Sqlx)?;
+            if has_stories {
+                let chapters = sqlx::query("SELECT c.template_id, c.chapter, s.id, s.title, s.subject_officer_id FROM event_story_chapters c JOIN event_stories s ON s.id = c.story_id ORDER BY c.template_id")
+                    .fetch_all(&self.pool).await.map_err(HistoryDbError::Sqlx)?;
+                for row in chapters {
+                    let id: String = row.get("template_id");
+                    if let Some(template) = templates.get_mut(&id) {
+                        template.story = Some(StoryChapter {
+                            story_id: row.get("id"), title: row.get("title"),
+                            chapter: u8::try_from(row.get::<i64, _>("chapter")).map_err(|_| HistoryDbError::Invalid(format!("故事章节越界：{id}")))?,
+                            subject_officer_id: row.get("subject_officer_id"), next: BTreeMap::new(),
+                        });
+                    }
+                }
+                let links = sqlx::query("SELECT template_id, choice_id, next_template_id, delay_turns FROM event_story_links ORDER BY template_id, choice_id")
+                    .fetch_all(&self.pool).await.map_err(HistoryDbError::Sqlx)?;
+                for row in links {
+                    let id: String = row.get("template_id");
+                    if let Some(story) = templates.get_mut(&id).and_then(|t| t.story.as_mut()) {
+                        story.next.insert(row.get("choice_id"), StoryLink {
+                            template_id: row.get("next_template_id"),
+                            delay_turns: u32::try_from(row.get::<i64, _>("delay_turns")).map_err(|_| HistoryDbError::Invalid(format!("故事等待时间越界：{id}")))?,
+                        });
+                    }
+                }
+                let rewards = sqlx::query("SELECT template_id, choice_id, equipment_id, count FROM event_choice_equipment ORDER BY template_id, choice_id, equipment_id")
+                    .fetch_all(&self.pool).await.map_err(HistoryDbError::Sqlx)?;
+                for row in rewards {
+                    let id: String = row.get("template_id");
+                    let choice_id: String = row.get("choice_id");
+                    let equipment_id: String = row.get("equipment_id");
+                    let equipment = EquipmentKind::from_id(&equipment_id).ok_or_else(|| HistoryDbError::Invalid(format!("未知剧情器具：{equipment_id}")))?;
+                    if let Some(choice) = templates.get_mut(&id).and_then(|t| t.choices.iter_mut().find(|c| c.id == choice_id)) {
+                        choice.effects.city_equipment.insert(equipment, u32::try_from(row.get::<i64, _>("count")).map_err(|_| HistoryDbError::Invalid("剧情器具数量越界".into()))?);
+                    }
+                }
+            }
+            if history_table_names(&self.pool)
+                .await?
+                .contains("scenario_story_openings")
+            {
+                let opening_ids = sqlx::query_scalar::<_, String>(
+                    "SELECT DISTINCT template_id FROM scenario_story_openings",
+                )
+                .fetch_all(&self.pool)
+                .await
+                .map_err(HistoryDbError::Sqlx)?;
+                for id in opening_ids {
+                    if let Some(template) = templates.get_mut(&id) {
+                        template.opening_only = true;
+                    }
+                }
+            }
+            let templates: Vec<_> = templates.into_values().collect();
+            validate_story_catalog(&templates).map_err(HistoryDbError::Invalid)?;
+            Ok(templates)
         })
     }
 }
@@ -1052,6 +1359,7 @@ impl HistoricalCatalog for SqliteHistoricalCatalog {
 fn apply_initial_life_event(
     officers: &mut BTreeMap<OfficerId, Officer>,
     scenario_id: &str,
+    scenario_year: i32,
     cities: &BTreeMap<CityId, City>,
     factions: &BTreeMap<FactionId, Faction>,
     profile: &OfficerProfile,
@@ -1059,6 +1367,11 @@ fn apply_initial_life_event(
 ) {
     match event.kind {
         LifeEventKind::Appear | LifeEventKind::ServeFaction | LifeEventKind::MoveToCity => {
+            let birth_year = profile
+                .birth_year
+                .or_else(|| officers.get(&profile.id).map(|officer| officer.birth_year))
+                .unwrap_or(event.year - ADULT_AGE as i32);
+            let minor = scenario_year.saturating_sub(birth_year) < ADULT_AGE as i32;
             let faction_id = event
                 .faction_id
                 .clone()
@@ -1093,10 +1406,16 @@ fn apply_initial_life_event(
                         city_id,
                         office_id: None,
                         stats: profile.stats,
+                        study_bonus: Default::default(),
+                        equipment: None,
                         loyalty: event.loyalty.unwrap_or(80),
-                        birth_year: profile.birth_year.unwrap_or(event.year - 18),
+                        birth_year,
                         gender: profile.gender.clone(),
-                        status: OfficerStatus::Active,
+                        status: if minor {
+                            OfficerStatus::Minor
+                        } else {
+                            OfficerStatus::Active
+                        },
                         profile: Some(profile.clone()),
                     },
                 );
@@ -1119,10 +1438,16 @@ fn apply_initial_life_event(
                         city_id,
                         office_id: None,
                         stats: profile.stats,
+                        study_bonus: Default::default(),
+                        equipment: None,
                         loyalty: event.loyalty.unwrap_or(75),
-                        birth_year: profile.birth_year.unwrap_or(event.year - 18),
+                        birth_year,
                         gender: profile.gender.clone(),
-                        status: OfficerStatus::Wild,
+                        status: if minor {
+                            OfficerStatus::Minor
+                        } else {
+                            OfficerStatus::Wild
+                        },
                         profile: Some(profile.clone()),
                     },
                 );
@@ -1132,6 +1457,49 @@ fn apply_initial_life_event(
             officers.remove(&profile.id);
         }
     }
+}
+
+async fn apply_scenario_officer_postings(
+    pool: &SqlitePool,
+    scenario_id: &str,
+    cities: &BTreeMap<CityId, City>,
+    factions: &BTreeMap<FactionId, Faction>,
+    officers: &mut BTreeMap<OfficerId, Officer>,
+) -> Result<(), HistoryDbError> {
+    if !history_table_names(pool)
+        .await?
+        .contains("scenario_officer_postings")
+    {
+        return Ok(());
+    }
+    let rows = sqlx::query_as::<_, (String, String, String, String)>(
+        "SELECT officer_id, faction_id, source_city_id, city_id
+         FROM scenario_officer_postings WHERE scenario_id = ?1",
+    )
+    .bind(scenario_id)
+    .fetch_all(pool)
+    .await
+    .map_err(HistoryDbError::Sqlx)?;
+    for (officer_id, faction_id, source_id, city_id) in rows {
+        if let Some(officer) = officers.get_mut(&officer_id)
+            && officer.is_active()
+            && officer.faction_id == faction_id
+            && officer.city_id.as_deref() == Some(source_id.as_str())
+            && factions
+                .get(&faction_id)
+                .is_some_and(|faction| faction.ruler_id != officer_id)
+            && cities.get(&source_id).is_some_and(|city| {
+                city.faction_id == faction_id
+                    && city.governor_id.as_deref() != Some(officer_id.as_str())
+            })
+            && cities
+                .get(&city_id)
+                .is_some_and(|city| city.faction_id == faction_id)
+        {
+            officer.city_id = Some(city_id);
+        }
+    }
+    Ok(())
 }
 
 fn clean_invalid_governors(
@@ -1319,7 +1687,44 @@ fn derive_city_level(profile: &CityProfile) -> u8 {
         CityScale::RegionalCapital => 6,
         CityScale::ImperialCapital => 8,
     };
-    (scale_base + profile.strategic_rank / 4).clamp(1, 10)
+    (scale_base + profile.strategic_rank / 4).clamp(1, CITY_MAX_LEVEL)
+}
+
+async fn scenario_facility_layouts(
+    pool: &SqlitePool,
+    scenario_id: &str,
+) -> Result<BTreeMap<CityId, Vec<CityFacility>>, HistoryDbError> {
+    if !history_table_names(pool)
+        .await?
+        .contains("scenario_city_facilities")
+    {
+        return Ok(BTreeMap::new());
+    }
+    let rows = sqlx::query_as::<_, (CityId, String, i64)>(
+        "SELECT city_id, kind, level FROM scenario_city_facilities
+         WHERE scenario_id = ? ORDER BY city_id, kind",
+    )
+    .bind(scenario_id)
+    .fetch_all(pool)
+    .await
+    .map_err(HistoryDbError::Sqlx)?;
+    let mut layouts: BTreeMap<CityId, Vec<CityFacility>> = BTreeMap::new();
+    for (city_id, kind, level) in rows {
+        let kind = serde_json::from_value(serde_json::Value::String(kind)).map_err(|_| {
+            HistoryDbError::Invalid(format!("剧本 {scenario_id} 的城池 {city_id} 含未知设施"))
+        })?;
+        let level = u8::try_from(level)
+            .ok()
+            .filter(|level| (1..=FACILITY_MAX_LEVEL).contains(level))
+            .ok_or_else(|| {
+                HistoryDbError::Invalid(format!("剧本 {scenario_id} 的城池 {city_id} 设施等级无效"))
+            })?;
+        layouts
+            .entry(city_id)
+            .or_default()
+            .push(CityFacility { kind, level });
+    }
+    Ok(layouts)
 }
 
 fn derive_city_materials(profile: &CityProfile) -> i32 {
@@ -1403,6 +1808,8 @@ fn officer_profile_from_row(row: SqliteRow) -> Result<OfficerProfile, HistoryDbE
         native_place: row.get("native_place"),
         birth_year: row.get("birth_year"),
         death_year: row.get("death_year"),
+        birth_year_estimated: row.get("birth_year_estimated"),
+        death_year_estimated: row.get("death_year_estimated"),
         gender: parse_gender(row.get::<String, _>("gender").as_str()),
         stats: OfficerStats {
             leadership: row.get::<i64, _>("leadership") as u8,
@@ -1454,6 +1861,8 @@ fn life_event_from_row(row: SqliteRow) -> Result<LifeEvent, HistoryDbError> {
             .get::<Option<i64>, _>("loyalty")
             .map(|value| value as u8),
         notes: row.get("notes"),
+        requires_defeated_faction_id: row.get("requires_defeated_faction_id"),
+        requires_target_city_control: row.get("requires_target_city_control"),
     })
 }
 
@@ -1519,6 +1928,13 @@ fn trimmed_optional(value: &Option<String>) -> Option<String> {
 fn validate_officer_profile_update(update: &OfficerProfileUpdate) -> Result<(), HistoryDbError> {
     if update.name.trim().is_empty() {
         return Err(HistoryDbError::Invalid("武将姓名不能为空".to_string()));
+    }
+    if update
+        .birth_year
+        .zip(update.death_year)
+        .is_some_and(|(birth, death)| birth > death)
+    {
+        return Err(HistoryDbError::Invalid("生年不能晚于卒年".to_string()));
     }
     for (label, value) in [
         ("统率", update.stats.leadership),
